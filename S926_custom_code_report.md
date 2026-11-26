@@ -463,3 +463,104 @@ attacks, and no key material is exposed in the plaintext boot area. Custom
    arbitrary code execution.
 5. Dumper payload: capture the decrypted application from RAM → full firmware
    image in plaintext → normal RE/patching from then on.
+
+---
+
+## 9. GPIO / pad analysis (V2.35 app image, after the string patch was confirmed on hardware)
+
+The `Hello World` string patch is confirmed working on the flashed unit, so the
+decompressed app image (`work/v235_app.bin`, base `0x802B0000`) is exactly the
+code that runs.  The following was extracted from it and from the stage-1
+loader (`work/stage1.bin`, base `0x80000010`).
+
+### 9.1 The GPIO controller
+
+Register block **`0xBD0B0000`** (KSEG1, uncached).  Banks are 0x38 bytes apart:
+
+| bank | dir (out-enable) | input level | output latch |
+|------|------------------|-------------|--------------|
+| 0 | `0xBD0B0000` | `0xBD0B0004` | `0xBD0B0008` |
+| 1 | `0xBD0B0038` | `0xBD0B003C` | `0xBD0B0040` |
+| 2 | `0xBD0B0070` | `0xBD0B0074` | `0xBD0B0078` |
+| n | `0xBD0B0000+0x38*n` | `+0x04` | `+0x08` |
+
+Extra per-bank/global registers seen in the driver: `0x84` (10-bit field),
+`0x88` (IRQ status/ack: bits 0..4 pending, bit 6 ack, bit 7 enable),
+`0x8C` (IRQ config, 4-bit), `0x48`/`0x4C` (5-bit / 2-bit mode fields).
+I2C pins and the tuner bus are *not* in this block.
+
+Evidence (all in `work/app.dis`):
+
+```
+80402270  out(bank0) |= mask          ; set bits
+80402290  out(bank0) &= ~mask         ; clear bits
+804022b8  *arg = out(bank0)           ; read back
+804022f0  *arg = in(bank0)            ; read pin levels
+80402308  dir(bank0) = arg            ; 0 = input, 1 = output
+80403768  out(bank1) |= mask
+80403788  out(bank1) &= ~mask
+804037b0  out(bank2) |= mask
+804037d0  out(bank2) &= ~mask
+804038b0 / 804038e8 / 80403900        ; IRQ enable / pending / config (0x88, 0x8C)
+```
+
+Driver: entry `0x803F7010`, task `0x803F7B20`, name string `DRV_GPIO_Task`
+(`0x8090EFF8`), semaphore `GPIOSEM` (`0x8090EFD4`), 20 line descriptors of
+16 bytes at `0x80ACC958`.  IRQ handler task `0x80402BC8`.
+
+### 9.2 Pin numbering
+
+The SDK uses one flat pin number, `pin = bank*32 + bit`, and the banks are the
+Novatek pad groups in the order **C, P, S, L, D, H, A, DSI** (group bases
+`0x00, 0x20, 0x40, 0x60, 0x80, 0xA0, 0xC0, 0xE0`).  The firmware itself logs
+
+```
+"EN_DRV_GPIO_PORT_H 0x%x"   ; string 0x8090EFDC, printed from 0x803F71E4
+```
+
+i.e. the board / panel code works on **port H = pins `0xA0..0xBF` (160..191)**.
+
+### 9.3 The tuner is *not* on GPIO
+
+The tuner/demod is driven over a dedicated 2-wire serial ("2WS") path
+(`"DEMOD DRV_2WS_Open Fail"` `0x80972778`, code `0x8066E10C`), plus the SDK
+I2C0/I2C1 drivers (`0x80677F2C`, `0x806781E4`).  Both stage-1 and the app also
+use an unidentified serial/mailbox block at **`0xBD080000`**
+(`+0x0C`/`+0x1C` timing = `0x6B3B0300`/`0x6B3B0B00`, `+0x14` TX, `+0x18` bit
+`0x100` = busy/done, `+0x04` RX, `+0x10` 3-bit clock divider; identical code at
+`0x800013A0..` in stage-1 and `0x803F43xx..` in the app).  On these Novatek STB
+designs the tuner pads (2WS clock/data, AGC, RF switch, and usually the LNB
+controller EN/VSEL/22 kHz lines, which sit behind the demod's own GPIO
+expander) are dedicated function pads selected outside the GPIO block above.
+They cannot be turned into GPIO by writing `0xBD0B0000` alone.
+
+### 9.4 The smart-card reader
+
+The driver pool (`0x8090C4A0`..`0x8090C5C0`) lists
+`MAIN, DrvPool, UART0, SYSTEM, EVENT, FLASH0, I2C0, STBC_MISC, STBC_GPIO, RTC0,
+PBC0, IR0, I2C1, ADC, TSPU, STC, VDEC0, ADEC0, VIDLAYER0/1, OSD1/2, CURSOR1/2,
+JPU0, VMIX0, TVE0, VTG0, HDMI001` — **there is no ISO-7816 / smart-card
+controller registered**.  Card handling is application-level (CA strings
+`NagraVision S.A.`, `Viaccess`, `Irdeto`, `Conax`, `"Card Inserted"`,
+`"Smartcard out"`, `"CardNoVer"`), so the slot is served either by
+`STBC_MISC`/`PBC0` or directly by a few SoC pads.
+
+Their exact pin numbers are *not* recoverable from the images by pure static
+analysis: the CA code reaches the GPIO layer through the driver handle and a
+function-pointer table, and the card messages are looked up through the string
+ID table (no `lui`/`addiu` reference to any of them exists).
+
+### 9.5 What this means for pin reuse
+
+* Free GPIO use is possible on the `0xBD0B0000` banks, but you must know which
+  pad is bonded to what — the app image does not contain a readable pin/pad
+  table, and `0xBD0B0000` writes only take effect on pads whose pinmux already
+  selects GPIO mode.
+* Tuner pads: dedicated function, not usable as GPIO without changing pinmux
+  (and it would kill tuning).
+* Card slot: 3-4 signal pads plus card-detect; giving up the reader frees them,
+  but they are ISO-7816 pads (3.3/5 V, series resistors, pull-ups), and whether
+  the SoC route is a hardware ISO-7816 block or bit-banged GPIO is still open.
+* To settle 9.4/9.5 the next concrete step is runtime, not static: hook a
+  function that is *known* to run (the OSD text renderer used by the patched
+  strings) and dump/scan the GPIO banks from the payload.
