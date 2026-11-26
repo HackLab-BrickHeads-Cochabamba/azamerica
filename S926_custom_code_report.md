@@ -98,10 +98,102 @@
 >    the vendor "address transform" pre-filter is mandatory. `zip2006.exe` is a
 >    hard dependency for any decompression.
 >
-> **Next step:** obtain a full W25Q64 dump (bootloader at flash `0x2D70`) and
-> find the `E030` emitter in `BootManager V1.8` to read the verified range and
-> algorithm. Alternatively, program the flash directly (CH341A), which bypasses
-> the bootloader's update verification entirely.
+> 6. **Root cause: the container parity word (solved).** A full W25Q64 dump
+>    (`W25Q64FV_az_america_s926.bin`) contains the stage-1 bootloader as a `9Z`
+>    LZ image at flash `0x2D70`: 16-byte preamble `AFD78F30 / 1 / A0000010 /
+>    0x6E30`, stream at `0x2D80`-`0x9BB0`. It decompresses to 64,056 bytes
+>    linked at **`0x80000010`** and holds the entire verifier:
+>    `spi/NT78320/spf_flash.c`, the header-type table `_EFB _APU __B1 __BM DRUN
+>    APP1 APP2 FRAW DRAW`, and the messages `Check Magic Code fail!!`,
+>    `Header Type Error!!`, `Attribute error!!` and `Image Parity Fail0x%08lX /
+>    0x%08lX`.
+>
+>    The parity routine is at `0x80003760`: it XORs every 32-bit **little-endian**
+>    word of a block and returns the accumulator. Its caller (`0x80003838`) runs
+>    it over the container starting at the magic (`+0x00`) with length =
+>    `payload_len` (`+0x14`), and reads the expected value at
+>    `base + payload_len - 4`. So the rule is:
+>
+>    ```
+>    parity = XOR over LE u32 words at file [0x38, 0x38 + payload_len - 4)
+>    stored at                        file  0x38 + payload_len - 4
+>    ```
+>
+>    Confirmed on the stock image: `payload_len = 0x3A0584`, slot at `0x3A05B8`,
+>    stored `D12FE8EB` = computed `D12FE8EB`. Both earlier patched builds still
+>    carried the *stock* `D12FE8EB` while their own computed parity was
+>    `6F2E3EF9` / `CBB4D84B` - so `BootManager` printed "Image Parity Fail" and
+>    the receiver showed `E030`. Beyond the magic, header type, the `0xAA55`
+>    attribute word and this parity word, nothing else in the container is
+>    validated.
+>
+>    `s926fw.py build_image()` already recomputes the parity; the two shipped
+>    files simply predate that code, and their `payload_len` shrank while the
+>    word was copied verbatim. `AZ_S926_V2.35_screen_FIXED.bin` is the rebuilt
+>    image: `s926fw.py parity` reports OK, the LZ stream is unchanged, and it
+>    differs from the rejected build by exactly the 4 parity bytes at
+>    `0x3A01D0`.
+>
+> 7. **The parity fix was necessary but not sufficient.** The fixed image was
+>    flashed and the receiver still answered `Failed!` / `E030`, so the parity
+>    word is not the check that fails. `work/emu.py` (Unicorn + Capstone in
+>    `work/venv`) runs the real BootManager code over the container copied to
+>    `0x83B00000` and returns **1 (pass)** for both the stock and the patched
+>    image: the magic check at `0x80003A38`, the
+>    header-type/attribute/parity check at `0x80003848` and the entry/load check
+>    at `0x80003E28` all accept it. (The loader image maps at `0x80000010`; its
+>    header-type table at `0x8000C37C` and the front-panel segment table at
+>    `0x8000CA54` are part of the image, so no `.data` copy is needed.)
+>
+>    The decompressed patched app is byte-identical to stock apart from the
+>    intended 143 bytes (7-byte hook at `0x8064F0A8` + 216-byte payload in the
+>    `0x80964240` cave), so no image-internal checksum is involved either.
+>    `E030` is therefore produced by the **application-side USB upgrade path**
+>    (its front-panel code builds `P100S%02X` / `P100T%02d` commands), not by the
+>    bootloader verifier. The reliable way around it is to program the flash
+>    directly:
+>
+>    ```
+>    python3 s926fw.py spi W25Q64FV_az_america_s926.bin \
+>        AZ_S926_V2.35_screen_FIXED.bin W25Q64FV_az_america_s926_PATCHED.bin
+>    minipro -p "W25Q64FV@SOIC8" -w W25Q64FV_az_america_s926_PATCHED.bin
+>    ```
+>
+>    The result (8,388,608 bytes, SHA-256
+>    `788a8db3f2d2056c67e3cc086d6506172503836f9307ca236088fd5043812c24`) keeps
+>    the boot sector and everything from flash `0x3D0000` up byte-identical to
+>    the dump, replaces only `0x10000`-`0x3D0000`, recomputes the parity inside
+>    the flash copy (`0x6F2E3EF9`, verified), and decompresses back to the
+>    patched image (hook word `08259090` = `j 0x80964240` present). The original
+>    dump remains the restore image.
+>
+> 8. **Hardware result (2026-11-25).** That SPI image was written and the
+>    receiver boots and works normally - but no `Hello World` appears. Since the
+>    box shows no side effects at all, the text API `0x8064F0A8` is most likely
+>    never reached by the live UI of this build (the 21 static call sites belong
+>    to a UI module this model does not run); the injected payload is inert
+>    rather than wrong. The USB path fails no matter what the file is called:
+>    the progress bar stops at ~79 % of the file, and the app container block
+>    ends at file `0x3C0038`, which is 78.8 % of 4,988,984 - so the app-side
+>    updater fails its own post-read check. Immediately after the container
+>    parity word there is an untouched 256-byte high-entropy block (stock file
+>    `0x3A05BC`, starting `0873FD74 B614F380...`) that looks like a
+>    signature/digest blob; the emulated bootloader never reads it, the app
+>    updater probably does. Consequence: USB upgrade of any modified container
+>    is a dead end, SPI programming is the route that works.
+>
+>    To separate "patched app is not running" from "hook target is wrong",
+>    `AZ_S926_V2.35_hello.bin` (`W25Q64FV_az_america_s926_HELLO.bin`, SHA-256
+>    `be0ae84461c15f1c624cae8a05c35d754b9a6a68753dac788cfff471391422ae`)
+>    additionally replaces the firmware's *own* UI strings with `Hello World`
+>    in EN/PT/ES - `0x8093652C` "Do you want to update software/database?",
+>    `0x8093659C` "Do not Power off !", `0x809446F8` " deseja atualizar
+>    software / banco de dados?", `0x80944778` "Atualizando dados ...",
+>    `0x8094E9D5`, `0x8094EA50`, `0x8094EA81` (Spanish) and `0x809447AC`
+>    "Nao desligue!" (PT, Latin-1). No code is involved in those edits, so if
+>    the dialogs show `Hello World` the patched image is live and only the hook
+>    address is wrong; if they still show the original texts, the running app
+>    is not the one in the region we patch.
 
 > ### Working files (regenerated after `/tmp` was wiped)
 > * `work/v235_app.bin` - decompressed APP1 image, 8,256,256 bytes, base `0x802B0000`
