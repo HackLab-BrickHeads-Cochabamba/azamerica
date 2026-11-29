@@ -564,3 +564,975 @@ ID table (no `lui`/`addiu` reference to any of them exists).
 * To settle 9.4/9.5 the next concrete step is runtime, not static: hook a
   function that is *known* to run (the OSD text renderer used by the patched
   strings) and dump/scan the GPIO banks from the payload.
+
+### 9.6 Runtime GPIO probe (built, not yet flashed)
+
+`AZ_S926_V2.35_gpiomon.bin` / `W25Q64FV_az_america_s926_GPIOMON.bin` reuse the
+working OSD-text hook at `0x8064F0A8` (cave `0x80964240`, 472-byte payload
+`s926_gpiomon.s`).  Once the UI is up, every 4th text draw updates one GPIO
+bank and advances to the next, so all eight banks cycle about every 32 draws:
+
+```
+0 xxxxxxxx      bank 0 input register, x=10 y=80
+1 xxxxxxxx      bank 1, y=104
+...
+7 xxxxxxxx      bank 7, y=248
+```
+
+The payload only reads `0xBD0B0004 + 0x38*n`, so no pad is driven and no
+direction/output register is written.  It reads the banks itself instead of
+calling the SDK's pin API, so it works without a driver handle.  The UI string
+table is left stock: anything that appears on screen comes from this payload.
+
+Firmware check: `parity` = `0xef756984` OK, decompressed app differs from stock
+only at the hook word and the cave, and the payload was exercised in Unicorn
+(one bank per call, correct lowercase hex, `$sp` balanced, bank index wraps
+7 -> 0).
+
+**First hardware result (2026-11-26): nothing on screen at boot.** That is
+expected, not a sign that the pins have to be driven: all 21 call sites of the
+hooked API live in the menu/banner renderer (`0x8052xxxx`-`0x8055xxxx`, reached
+through the display task `0x8051B268` that the boot path starts at
+`0x803D3A54`), so the payload only runs while the receiver is drawing its own
+UI text - the plain TV picture draws none. The `64`-call warm-up in
+`s926_gpiomon.s` also delays the first paint. `s926_gpiomon2.s` (460 bytes) is
+the same probe without the warm-up (draws from the 8th text call, one bank per
+call, all eight lines filled within eight draws) and ships as
+`AZ_S926_V2.35_gpiomon2.bin` / `W25Q64FV_az_america_s926_GPIOMON2.bin` (SHA-256
+`c26e5d527fe7d69151a6b8cf903f55c85014cf3fdc96ddb99691d3ef03b26825`, parity
+`0xb9214eee` OK, served app differs from stock only at the hook word and the
+cave).
+
+Static confidence for eight banks: the pin dispatcher at `0x80402318` rejects
+`a0 >= 8` and indexes an 8-entry jump table at `0x808D137C`, and pins are
+`bank*32 + bit` over the C,P,S,L,D,H,A,DSI pad groups.
+
+Procedure with the card reader: with the monitor on screen, apply 0 V (and
+separately 3.3 V through ~1 kOhm) to one card contact at a time - C2 RST,
+C3 CLK, C7 I/O, and a card-detect switch - and note which hex digit/bit
+changes.  Do not drive C1 VCC or C5 GND.  The contact that moves a bit is the
+pad for that line; the bank is the leading digit, the bit is the hex digit
+position in its word (bit 0 = rightmost).  The output/drive test is then built
+for that bank only, instead of walking all 256 pads blind.
+
+### 9.7 First hardware reading (2026-11-26, unit flashed with GPIOMON2)
+
+The table does render, but only on the pages that call the hooked text API:
+`Installation > Antenna Setting`, `USALS Setup`, `Patch Menu`, `Priority List`.
+Plain TV and the other menus draw no text through `0x8064F0A8`, so the overlay
+is invisible there.  That matches the 21-call-site analysis in 9.6 and is the
+final confirmation that the hook works.
+
+One snapshot supplied by the operator (`pin_changes.txt`), card-detect switch
+connected and held:
+
+```
+C  (bank 0)  7E0400FF   bits 0-7, 10, 25-30
+P  (bank 1)  00000000   none
+S  (bank 2)  00000000   none
+L  (bank 3)  07B807B8   bits 3,4,5,7,8,9,10,19,20,21,23,24,25,26
+D  (bank 4)  2460BB14   bits 2,4,8,9,11,12,13,15,21,22,26,29
+H  (bank 5)  00000015   bits 0,2,4  (flat pins 160,162,164)
+A  (bank 6)  000000F3   bits 0,1,4,5,6,7
+```
+
+Bank 7 (DSI) is missing from the capture; its line is the last one painted
+(`y = 248`) and may be clipped at the bottom of the OSD area or erased by the
+menu repaint.  `P` and `S` read all-zero (nothing bonded / nothing driving).
+
+Two things this snapshot cannot do by itself: it is one state only, so the
+switch bit cannot be isolated (a card-detect contact must move exactly one
+bit; the other banks must stay put).  A second capture with the switch in the
+opposite position, or just the name of the digit that flips, settles it.
+
+C2/C3/C7 showed no activity on a meter.  Expected: the CA stack keeps the
+ISO-7816 interface idle (no clock, RST low, I/O released) until it actually
+runs a card session - i.e. on a scrambled channel or in a CA/smart-card page -
+and a 3.3-5 MHz clock reads as a near-constant DC level on a multimeter
+anyway.  If the reader is bit-banged from this GPIO block, one digit in one
+bank will look unstable while a card session runs; if every digit is rock
+steady, the ISO pads are dedicated function pads outside `0xBD0B0000` (same
+conclusion as the tuner in 9.3) and only card-detect is ours to use.
+
+Switch found on the GPIO block => the drive test is built for that single bank
+and bit, never for a blind sweep.
+
+### 9.8 Full 8-bank capture and the direction probe (GPIOMON3)
+
+Complete snapshot from the operator (card-detect switch connected):
+
+```
+C   (0)  7E0400FF      L (3)  07B807B8      H (5)  00000015      DSI (7) 00000000
+P   (1)  00000000      D (4)  2460BB14      A (6)  000000F3
+S   (2)  00000000
+```
+
+`P`, `S` and `DSI` read all-zero (nothing bonded / nothing driving).  Live pad
+groups are `C`, `L`, `D`, `H` and `A`.
+
+Operator observations: zapping channels moves several bits *at the same time*
+in more than one bank (tuner/demod/panel traffic - those pads are in use), while
+the card switch moves bits one at a time.
+
+An input word alone cannot answer "can I drive this pad": it does not say
+whether the pad is an output, and writes only land on pads whose pinmux already
+selects GPIO.  The out-enable register at `+0x00` (write site `0x80402308`,
+read site `0x804022f0` reads `+0x04`) does answer the first half.  `GPIOMON3`
+is `s926_gpiomon2.s` extended to print both words per bank:
+
+```
+0 iiiiiiii dddddddd     i = input level, d = out-enable (1 = firmware drives it)
+...
+7 iiiiiiii dddddddd
+```
+
+Build: `s926_gpiomon3.s` (600 B) -> `s926_gpiomon3.bin` ->
+`AZ_S926_V2.35_gpiomon3.bin` (parity `0xb53ea25b` OK) ->
+`W25Q64FV_az_america_s926_GPIOMON3.bin` (SHA-256
+`970f4ffd835f5c52da48deba7e7dc29ce4b399f1caa39cbbb68387f8aeb992fe`).  Verified:
+served app differs from stock in 91 runs / 297 bytes, first `0x8064f0a8` (= hook
+word `0x08259090`, `j 0x80964240`), last `0x809643e7`, payload byte-exact at the
+cave, rest of the cave untouched.
+
+Reading: a `d` bit of 1 means the firmware already owns that pad (do not
+steal it).  `d` = 0 plus a bit that never moves means an idle input and the
+best reuse candidate; the final proof is still write + meter.
+
+### 9.9 Direction words: what the firmware owns (2026-11-26)
+
+> **SUPERSEDED - see 9.12.**  The two words printed by `GPIOMON3` are *not* an
+> input word and an out-enable word; they are the panel controller's last
+> command word and its status word.  Everything derived below from them, and
+> the `e & ~d` interpretation in 9.11, is void.
+
+
+Second capture, now `n iiiiiiii dddddddd` (`i` = input level, `d` = out-enable):
+
+```
+0 7E0400FF 7E40AA00      4 2460BB00 000000A1
+1 00000000 000004C6      5 00000015 00000080
+2 00000000 00000000      6 000000F3 00000001
+3 07B807B8 00000000      7 00000000 00000000
+```
+
+`d` = 1 means the firmware has that pad's output driver enabled, i.e. the pad
+belongs to the firmware.  Only **21 pads** are driven in the whole 256-pad
+space:
+
+| bank | group | driven bits (`d`) | not driven | of those, input reads 0 |
+|------|-------|-------------------|-----------|--------------------------|
+| 0 | C   | 9,11,13,15,22,25,26,27,28,29,30 | 21 | 12: 8,10,12,14,16,17,19,20,21,23,24,31 |
+| 1 | P   | 1,2,6,7,10                      | 27 | 27 |
+| 2 | S   | -                               | 32 | 32 |
+| 3 | L   | -                               | 32 | 18: 0,1,2,6,11,12,13,14,15,16,17,18,22,27,28,29,30,31 |
+| 4 | D   | 0,5,7                           | 29 | 19 |
+| 5 | H   | 7                               | 31 | 28 |
+| 6 | A   | 0                               | 31 | 26 |
+| 7 | DSI | -                               | 32 | 32 |
+
+The other column is just as informative: pads that are *not* driven but read 1
+(`C` bits 0-7 and 18, `L` bits 3,4,5,7,8,9,10,19,20,21,23,24,25,26, `D` bits
+8,9,11,12,13,15,21,22,26,29, `H` 0,2,4, `A` 1,4,5,6,7) are held high by
+something on the board - a key matrix, a detect contact, an interrupt line, a
+chip's output.  They are in use even though the SoC is not driving them, so
+they are the worst candidates.  The best candidates are the 194 pads that are
+neither driven nor pulled high.
+
+`d` alone still does not prove a pad is usable: the out-enable bit only has an
+effect if that pad's pinmux selects GPIO.  That is what section 9.11 measures.
+
+### 9.10 "Disable the smartcard and the tuner to get all pins" - what that can and cannot buy
+
+It cannot buy the tuner pins.  The tuner/demod sits on the 2WS bus (`0xBD080000`)
+and the SDK I2C controllers, and those pads are dedicated function pads muxed
+outside `0xBD0B0000` (9.3).  "Disabling" the tuner in firmware stops the
+traffic; it does not hand the pad back, because pad ownership is set by the
+pinmux, not by which driver is running.  The same is true of the smart-card
+pads: the driver pool has no ISO-7816 controller (9.4), so the reader is either
+bit-banged through this GPIO block or wired to fixed-function pads, and in both
+cases stopping the CA stack only ends the traffic.
+
+Even if the pinmux were flipped, those nets are still routed to the tuner chip
+and the card connector.  An output would drive the tuner's input pin (usually
+harmless, but the tuner keeps loading the net), and you still cannot route the
+pad to a new connector - the pad is under the SoC, not on a free header.
+
+What "disabling" does buy is real, just smaller: every pad the firmware stops
+touching becomes a pad you can drive without a fight, and the CA/tuner tasks
+stop polling pins (which removes spurious reads of your new inputs).  That is
+worth doing *after* the usable set is known, not instead of measuring it.
+
+So the practical goal is not "all 256 pads": it is the subset that is (a) in
+GPIO mode, (b) not driven by the firmware, (c) not held by another chip.  (c)
+came out of 9.9, (b) too; (a) is measured next.
+
+### 9.11 GPIOTEST - does the pad follow the latch?
+
+> **SUPERSEDED - see 9.12.**  The hardware run returned `e = 00000000` for all
+> eight banks, which 9.12 explains: there is no 32-pad latch behind
+> `0xBD0B0000 + 0x38*n` to follow.
+
+
+Payload `s926_gpiotest.s`, same hook `0x8064F0A8`, same cave `0x80964240`.  One
+bank per OSD text call:
+
+```
+0 eeeeeeee dddddddd      e = pads that followed the latch (GPIO mode, free)
+...                      d = out-enable word (firmware-driven pads)
+7 eeeeeeee dddddddd
+```
+
+Per pad with `d` bit = 0:
+
+```
+dir |= mask;  latch |= mask;  read in  -> hi
+              latch &= ~mask; read in  -> lo
+dir &= ~mask; latch = original
+echo bit = (hi == 1) && (lo == 0)
+```
+
+i.e. the pad is driven for a few hundred nanoseconds, both levels are read back,
+and the original `dir`/`latch` values are written back.  A `1` in `e` means the
+pad really is a GPIO output and nothing is fighting it.  A `0` means either the
+pinmux selects another function (the usual case for tuner/CA/video pads) or
+something on the board holds the net - both mean "do not use".
+
+Contention is momentary by construction, so this is not the blind sweep that
+was ruled out; nothing stays driven after the call.
+
+Build: `s926_gpiotest.bin` 756 B -> `AZ_S926_V2.35_gpiotest.bin` (parity
+`0x6316b930` OK) -> `W25Q64FV_az_america_s926_GPIOTEST.bin` (8,388,608 B,
+SHA-256 `df6e39f5ec4b87fa22a531f706480c262ebc25f67707f75952c2ddc2cf6370f1`).
+Verified: 115 runs / 392 bytes vs stock, first `0x8064f0a8` (`d8ffbd27` ->
+`90902508`), last `0x80964483`, payload byte-exact at the cave.
+
+Reading the result: the `e` word is the usable-pad map of that bank.  Compare it
+with the `d` word; `e & ~d` is the set of pads that are GPIO-mode and free.
+Then, to make sure a pad is not the card reader, open a CA page or insert a card
+and check that its `d` bit does not appear - if the CA stack bit-bangs the
+reader, the reader pads switch to output only during a card session.
+
+### 9.12 Correction: `0xBD0B0000` is the panel controller, not a 256-pad GPIO array
+
+Third capture (`pin_changes_3.txt`, `n eeeeeeee dddddddd`):
+
+```
+0 00000000 7E40AA00      4 00000000 000000A1
+1 00000000 000004C6      5 00000000 00000080
+2 00000000 00000000      6 00000000 00000001
+3 00000000 00000000      7 00000000 00000000
+```
+
+The `d` column is byte-for-byte the `d` column of 9.9 and the `e` column is
+uniformly zero.  That is not "no pad follows the latch": it is the same two
+registers read again, and the momentary drive never reached anything because
+`+0x00`/`+0x04`/`+0x08` are not direction/level/latch registers.
+
+**Proof that `+0x00` holds a command word.**  `0x80401248` takes one flag,
+builds the literal `0x7E40AA00` (flag set) or `0x7E405500` (flag clear) and
+calls `0x80401228` -> `0x80402308`, which is `sw $4, 0($0xBD0B0000)`.  The
+`d` word captured on every run, `0x7E40AA00`, is that literal read back - the
+register returns what was last written to it.
+
+**Proof that `+0x04` is a protocol response, not pad levels.**  The app reads
+it (`0x804022f0`) into a stack slot and feeds the word to `0x80401280`, a
+decoder that dispatches on the top byte (`0x7E`) and then on the second byte
+(`0x02`, `0x04`, `0x09`, `0x0F`, `0x40`, `0xF0`, `0xF1`, ...), with a 41-entry
+handler table at `0x808D12D8`.  `0x80401418` builds the outbound word the same
+way: `0x7E000000 | (reg << 16) | (arg << 8) | arg`.  The captured input word,
+`0x7E0400FF`, carries the same `0x7E` prefix.  So the block is a
+command/response interface, and `0x7E` is its opcode class.
+
+**What the block actually is.**  A front-panel (display + key + lamp) controller:
+
+| offset | meaning | evidence |
+|--------|---------|----------|
+| `0x00` | command word (`0x7E....`) | `0x80402308` write site; `0x80401248` literal |
+| `0x04` | status/response word | `0x804022f0` read, decoded at `0x80401280` |
+| `0x08` | control flags, bit 0 and bit 8 | `0x80402270`/`0x80402290`, `0x804022d0` |
+| `0x10` | display on / brightness, `value << 7` | `0x8041F0B0` |
+| `0x14` | display timing (`0x0783xxxx`, `0x2387`) | `0x8041F050` |
+| `0x18`,`0x1C` | display enable bits | `0x8041F0F0`, `0x8041F130` |
+| `0x90`,`0x94`,`0x98` | 7-segment nibble ports (4 digits x 3 bits) | `0x8041EE70` |
+| `0x9C` | 12-bit lamp/relay latch, `n < 12`, RMW set/clear | `0x8041ECF0` |
+| `0xA0` | 12-bit key/input word, bit test, `AND 0xFFF` | `0x8041EE18` |
+| `0xA4` | 12 packed level/PWM fields (shift/width from table `0x80A0BAA0`, 3 bytes per channel) | `0x8041ED38` |
+| `0xA8` | flag register, set/clear by mask | `0x8041EC80`, `0x8041ECA0` |
+| `0xAC` | plain word register, read/write | `0x8041ECC0`, `0x8041ECD8` |
+
+Stage-1 has the same 12-bit helpers at `0x8000A3E8` (write `0xBD0B009C`) and
+`0x8000A430` (write `0xBD0B00A0`), both with `sltiu $2,$4,0xc` - twelve
+channels, exactly.
+
+The SDK "GPIO" driver on this die is a thin pin-owner layer in front of this
+block: `0x803F7010` initialises 20 line descriptors of 16 bytes at
+`0x80ACC958`, task `0x803F7B20` walks them, and the actual set/get ends in the
+12-bit helpers above (`0x8041ECF0`, `0x8041EE18`), with the pin index checked
+against `0x29`.  There is no 32-bit-per-group direction/latch array here.
+
+**Consequences.**
+
+* There is no 256-pad array and therefore no "194 free pads"; 9.9 and 9.11 are
+  void.  `GPIOTEST`'s all-zero echo is the correct result and it confirms this
+  model rather than contradicting it.
+* The real reusable resource on this block is the **12 lamp bits at `0x9C`**
+  (plus the 12 level fields at `0xA4`).  A S926 front panel is a 4-digit
+  7-segment display plus a few keys, so most of the twelve are very likely
+  unconnected or spare - and the three unused pins on the display connector,
+  two of which reach the SoC through a resistor pack, are exactly the sort of
+  net a spare lamp/key line would be on.
+* Those pins are output-only lamp sinks/sources driven by the panel block, not
+  general-purpose bidirectional pads; the pinmux for them is not exposed by any
+  register the firmware touches.
+
+### 9.13 PANELTEST - dump the block and sweep the twelve lamp bits
+
+`s926_paneltest.s` -> `s926_paneltest.bin` (743 B), same hook
+(`0x8064F0A8`) and cave (`0x80964240`).  Every OSD text call paints, most
+important line first (the bottom of the OSD area can be clipped, 9.8):
+
+```
+LAMP ALL ON      or LAMP ALL OFF
+9C XXXXXXXX      <- also written by the payload
+A0 XXXXXXXX
+90 XXXXXXXX
+94 XXXXXXXX
+98 XXXXXXXX
+A4 XXXXXXXX
+A8 XXXXXXXX
+```
+
+and forces `0xBD0B009C` to `0xFFF` for 2048 text calls, then to `0x000` for
+the next 2048, so a multimeter on a spare connector pin sees a long static
+window in each state while the last line says which state is active.  A pin
+that follows that line is one of the twelve lamp outputs.
+
+Build and verify:
+
+```
+llvm-mc -triple=mipsel -mcpu=mips32 -filetype=obj s926_paneltest.s -o s926_paneltest.o
+llvm-objcopy -O binary --only-section=.text s926_paneltest.o s926_paneltest.bin
+python3 s926fw.py --zip2006 zip2006.exe hook AZ_S926_V2.35_UP_20-01-2024.bin \
+    work/v235_app.bin s926_paneltest.bin AZ_S926_V2.35_paneltest.bin \
+    --at 0x8064F0A8 --cave 0x80964240
+python3 s926fw.py spi W25Q64FV_az_america_s926.bin AZ_S926_V2.35_paneltest.bin \
+    W25Q64FV_az_america_s926_PANELTEST.bin
+```
+
+| artefact | size | SHA-256 |
+|----------|------|---------|
+| `AZ_S926_V2.35_paneltest.bin` | 4,988,984 | `3c89976aa6ebd9b169cc45d6be34704789ec80d385ad09b3b974ff59124a81e0` |
+| `W25Q64FV_az_america_s926_PANELTEST.bin` | 8,388,608 | `ca881230d1c173d1978b7b238a380c7d3b5ab8af7165e141e42d739f9fb65b55` |
+
+Container parity `0xc5f1bacf`.  Verified by unpacking the built container and
+diffing against `work/v235_app.bin`: 398 bytes differ, first `0x8064F0A8`
+(`d8ffbd27` -> `90902508`, `j 0x80964240`), last `0x80964525`, the 743 payload
+bytes are byte-exact at the cave and the rest of the cave is untouched.
+
+Size limit: the app container is spliced into a fixed region, so the
+recompressed stream must not exceed the stock 3,267,424 bytes (`hook` errors
+with `app container grew to ..., which overruns the next region`).  763 bytes
+of payload overflowed by 4 bytes; 743 fits (3,267,380).
+
+How to read it: note the value of `9C` and the last line, put the meter on each
+of the three spare connector pins against ground, and record the level in both
+states.  A pin that is high in `LAMP ALL ON` and low in `LAMP ALL OFF` is lamp
+bit *n*; `9C` tells you which bits the firmware itself keeps set (those are in
+use), and a bit that never appears in `9C` on any menu page is free.
+
+### 9.14 I2CKEY - send key events out on the tuner bus
+
+Goal: with an Arduino on the demod's SDA/SCL, learn which remote/panel button
+was pressed without decoding the IR receiver at all.
+
+**Panel event queue.** `0x80401280` decodes the panel controller's `0x7E..`
+words and pushes two classes into a 16-entry ring with `0x80400AA0(word)`:
+
+| reg byte | action |
+|----------|--------|
+| `0x02` | `0x804013C4` pushes the whole word, clears a flag at `0x80A09D89` |
+| `0x04` | `0x8040136C` pushes the whole word |
+
+`0x80400AA0` is a 15-instruction leaf function - no calls, no stack - and it
+has exactly two callers, both in that decoder.  That makes it the cheapest
+single hook point for every panel/remote event:
+
+```
+0x80400AA0  lui   $7, 0x80ac
+0x80400AA4  addiu $5, $7, 0x281c      ring base 0x80AC281C
+0x80400AA8  lw    $8, 0x281c($7)      head
+0x80400AAC  lw    $6, 0x4($5)         tail
+```
+
+The ring lives at `0x80AC281C` (head), `0x80AC2820` (tail), entries
+`0x80AC2824 + 4*i`.
+
+**Bus.** `0xBD080000` is the SoC's 2-wire master: `+0x14` is the byte to
+shift, `+0x18` is control/status.  From `0x803F43B0` (the vendor one-byte
+write) the control word is `0x700 | flags` with bit 3 = START and bit 0 =
+STOP, and the status bit `0x00100000` reads back set when the byte is done:
+
+```
++0x18 = 0x708   +0x14 = address<<1     poll 0x100000     (START, no STOP)
++0x18 = 0x709   +0x14 = data byte      poll 0x100000     (STOP)
+```
+
+`0x803F4338(byte, flags, mask, retries)` is that primitive;
+`0x803F4658(mask, value, retries, mode)` is the response wait.  The driver
+struct seen by both is at `0x80ABC100` (not `0x80ACC110` as 9.12 guessed), with
+the address byte at `+0x0B` and the data byte at `+0x0E`.
+
+**Payload.** `s926_i2ckey.s` (360 B) hooks `0x80400AA0`, filters
+`(word >> 24) == 0x7E && ((word >> 16) & 0xFF) == 0x04`, and writes three
+bytes to slave `0x42`:
+
+```
+0x84 (0x42 write)   key_byte1 = (word >> 8) & 0xFF   key_byte2 = word & 0xFF
+```
+
+Every wait is a bounded `0x8000`-iteration poll; on timeout the payload
+restores registers and returns, so a dead bus cannot wedge the box the way
+PANELTEST did.  It touches no panel register and no vendor driver, and the
+two overwritten instructions are replayed before `j 0x80400AA8`.
+
+Build and verify:
+
+```
+llvm-mc -triple=mipsel -mcpu=mips32 -filetype=obj s926_i2ckey.s -o s926_i2ckey.o
+llvm-objcopy -O binary --only-section=.text s926_i2ckey.o s926_i2ckey.bin
+python3 s926fw.py --zip2006 zip2006.exe hook AZ_S926_V2.35_UP_20-01-2024.bin \
+    work/v235_app.bin s926_i2ckey.bin AZ_S926_V2.35_i2ckey.bin \
+    --at 0x80400AA0 --cave 0x80964240
+python3 s926fw.py spi W25Q64FV_az_america_s926.bin AZ_S926_V2.35_i2ckey.bin \
+    W25Q64FV_az_america_s926_I2CKEY.bin
+```
+
+| artefact | size | SHA-256 |
+|----------|------|---------|
+| `AZ_S926_V2.35_i2ckey.bin` | 4,988,984 | `3bb91a2199566aea3e7757b720fe70a99fa219bda7599a47413dcba22f270737` |
+| `W25Q64FV_az_america_s926_I2CKEY.bin` | 8,388,608 | `1ae5ef84df7727a33ea67c9b3415d6934a5b6f08dd6be0d8ffc59c6d81da6a66` |
+
+Container parity `0x05d086bd` (OK).  The recompressed stream actually shrank
+(3,267,424 -> 3,266,948), so the old 44-byte headroom is gone as a limit for
+this hook.  Verified by unpacking: 246 bytes differ from stock, first
+`0x80400AA0` (`ac80073c` -> `90902508`, `j 0x80964240`), last `0x809643A3`;
+the payload is byte-exact and the rest of the cave is untouched.
+
+**Arduino side.** `arduino/s926_i2c_slave/s926_i2c_slave.ino` is a passive
+slave at `0x42` that prints `key event: aa bb` for every write.  The S926
+SoC is master-only, so the Arduino must never start a transfer, must not hold
+SDA, and must not stretch SCL.
+
+**How to read it.** Flash `W25Q64FV_az_america_s926_I2CKEY.bin`, wire the
+Arduino to the demod's SDA/SCL plus ground, open the serial monitor, and press
+each button.  Every press that goes through the panel controller prints one
+line; the two bytes are the button's identity, so the map can be built once
+and then moved into the sketch (or into an on-screen readout later).  If
+nothing prints at all, the remote's IR is not going through the panel
+controller (`STBC_IR_ISR` path) and the IR receiver itself has to be decoded.
+
+**Risks.** The write is issued from whatever context calls the panel decoder,
+so it can collide with a tuner transfer already in flight; the demod may then
+return an error and tuning can drop out (accepted).  If the payload does not
+run at all, the box behaves exactly as stock apart from the two replayed
+instructions.  `W25Q64FV_az_america_s926.bin` remains the restore image.
+
+### 9.15 FBPROBE - display engine scan and the app's own framebuffer
+
+**Question.** The app draws its whole UI through its own graphics library, so
+before any Doom-style port there has to be an answer to "where are the
+pixels?".  `0xBE180000` is the display block the driver pokes (9.7), but the
+registers that decide where the OSD plane is fetched from were never read.
+`s926_fbprobe.s` reads them, and paints a pattern to prove the mapping.
+
+**Hook.** `0x8064F0A8` again (cave `0x80964300`), four prologue instructions
+replayed, exactly like `s926_screen.s`.  The dump runs on the **first** text
+draw: all 21 call sites of that API live in the menu renderer
+(`0x805281B0`..`0x80573428` plus three banners), so the first call is already
+from a page whose surface and display engine exist.  An earlier build waited
+96 calls, which is pointless once the caller set is known and only delayed the
+report.  The payload then repaints every 8th call.
+
+**Collected read-only.** 128 words, `0xBE180000`..`0xBE1801FC`, printed four
+per line with the eCos `diag_printf` at `0x8075BC68` (`"%08x %08x %08x %08x"`),
+which is the same console that produced the boot log.  No UART register is
+written directly, so the output cannot collide with the app's own driver.
+
+**What the surface is.** The rect API `0x8051F770(x, y, w, h, colour)` loads a
+handle from `0x80A05034` and passes it to `0x46E4F8`.  `0x415D38` is not a
+lookup at all - it is `jr $ra` / `lui $2,0x8000`, i.e. "return the KSEG0 tag" -
+so the object is `0x80000000 | (handle & 0x0FFFFFFF)`.  Its layout, from
+`0x8046D950` (solid fill) and `0x8046DAE8` (32bpp memcpy row fill):
+
+| offset | meaning |
+|---|---|
+| `+0x08` | handle, checked against the id |
+| `+0x10` | owner/device object |
+| `+0x14` | lock id used by `0x46B8C8` / `0x46B908` |
+| `+0x4C` | width (halfword), 720 |
+| `+0x4E` | height (halfword), 576 |
+| `+0x50` | pixel format index 0..13, dispatched through `0x808F11C0` by `0x8046D8C0` |
+| `+0x5C` | palette / second buffer |
+| `+0x60` | pixel buffer base - the row fill copies `colour` here |
+| `+0x8C` | format class 1..3, where 1 is the 32bpp `sll x,2` path |
+
+The probe prints `SF <handle> <object> <pixel base>` and then the first 32
+object words, so pitch/format do not have to be guessed.  A candidate OSD base
+register in the `R` dump that equals (KSEG0 or physical) that pixel base
+confirms the hardware scans the same buffer the UI renders into.
+
+**Paint.** Four rows of colour bars at row 64 of the pixel buffer (2880 words),
+written directly - no call into the graphics library, so there is no chance of
+re-entering its surface lock from inside the text renderer.  Row 0 was the
+first choice but it is overscanned on this TV: the GPIO table drawn at
+`y=80..248` was visible, a row-0 paint was not (§9.7).  Row 64 is placed with
+`pitch = width(+0x4C) * 4`, i.e. the 32bpp assumption; if the surface turns out
+to be 16bpp the bars land elsewhere inside the same buffer, which is harmless
+for a probe.  Guarded to a 4-byte-aligned KSEG0 buffer and a physical handle;
+otherwise the probe only prints.  Repainted every 8th text call so the UI's own
+redraws do not hide it.  `PB <buffer>` is printed once (the printed address is
+the buffer base, before the +row offset).
+
+**Build.**
+
+```
+llvm-mc -triple=mipsel -mcpu=mips32 -filetype=obj s926_fbprobe.s -o s926_fbprobe.o
+llvm-objcopy -O binary --only-section=.text s926_fbprobe.o s926_fbprobe.bin
+python3 s926fw.py --zip2006 zip2006.exe hook AZ_S926_V2.35_UP_20-01-2024.bin \
+    work/v235_app.bin s926_fbprobe.bin AZ_S926_V2.35_fbprobe.bin \
+    --at 0x8064F0A8 --cave 0x80964300
+python3 s926fw.py spi W25Q64FV_az_america_s926.bin AZ_S926_V2.35_fbprobe.bin \
+    W25Q64FV_az_america_s926_FBPROBE.bin
+```
+
+| artefact | size | SHA-256 |
+|----------|------|---------|
+| `AZ_S926_V2.35_fbprobe.bin` | 4,988,984 | `fd877fc3766151b32a60c0d0cc54d2cf0546ace5bf3df56081de066f0619b0e3` |
+| `W25Q64FV_az_america_s926_FBPROBE.bin` | 8,388,608 | `170e85f51a62f53a43d74f6f70c5b5f73cf4c26ab140d5069310e4ba22a7f86a` |
+
+Container parity `0x1e23d065` (OK), stream 3,267,424 -> 3,267,024.  Verified by
+unpacking: 198 words differ from stock, first `0x8064F0A8`, last `0x80964680`
+(inside the 898-byte payload); the payload is byte-exact and the rest of the
+cave down to `0x80964830` is still stock zeros.
+
+**Compressor caveat (new).** The vendor compressor is not monotonic in the
+payload size.  The same 878-byte payload produced a normal stream at cave
+`0x80964300` and a stream ~129 KB larger - over the 0x3D0000 region limit -
+at cave `0x80964240`; sizing tests around the boundary gave OK/FAIL/OK for
+1140/1150/1160-byte truncations.  So a "container grew" error means try another
+cave offset before shrinking the payload.
+
+**How to read it.** Flash the SPI image, capture the console at 115200 8N1
+(the same Bus Pirate UART bridge that produced `serial_out.sh`), and run
+`fbprobe_decode.py <log>`.  The decoded `R` block gives the plane base and
+stride/format candidates; `SF`/`S` give the software surface; `PB` says
+whether the bars were painted.  **The probe only runs where the UI draws
+text**, so open `Installation > Antenna Setting` (or USALS Setup, Patch Menu,
+Priority List) and leave the capture open; the TV picture itself calls nothing
+through `0x8064F0A8`.
+
+**First hardware run (2026-11-28).** The image was flashed and booted, and the
+capture (`serial_out_2.sh`) is byte-for-byte the stock boot log up to
+`bOK:1 180 180 21 21` - no `FBPROBE`, no `SF`, no `PB`.  The decoder therefore
+reported "no output at all".  That build waited 96 calls before printing and
+painted at the overscanned row 0, so the report was revised to fire on the
+first text draw and to paint at row 64.
+
+**Second hardware run - the box froze.** With that revision flashed, the
+receiver stopped on the standby clock screen (`22:00` at the bottom), the
+remote did nothing and no UART byte appeared.  The cause is not the console and
+not the register read, it is a defect in the payload itself:
+
+> **`jal` to a label inside the payload does not survive the hook.**  The
+> payload is assembled at address 0 and copied verbatim into the cave, so
+> `jal dump`/`jal paint`/`jal pstr`/`jal dumpblock` are encoded as
+> `jal (section_offset >> 2)` - `llvm-readobj -r` still lists six `R_MIPS_26`
+> relocations, and the built `.bin` really does hold targets `0x26C`/`0x2AC`.
+> MIPS `jal` takes its top four address bits from the delay-slot PC, so the
+> call became `jal 0x8000026c`, i.e. physical low DDR, not `0x8096456c`.  The
+> first text draw therefore jumped into low memory and the receiver hung before
+> any print, which is exactly the observed picture.  `diag_printf` was never
+> reached by that build, so the "console blocks in this context" theory is
+> unproven (and no longer needed for the diagnosis).
+
+**Rule for every future payload.** Only these control transfers are safe in a
+cave: PC-relative branches (`bal`, `beq`, `b`, loop branches), and `jal` to a
+real address in `0x80xxxxxx` (the region bits then match the PC).  A call to a
+local helper must be built by hand:
+
+```
+    addiu   $t9, $s0, helper-base    # s0 = address of the `base` label
+    jalr    $t9
+    nop
+```
+
+`gpiomon2` worked because it had no internal call at all - everything was
+inline and the only `jal` went to the OSD API.
+
+### 9.16 FBPROBE2 - report the surface on the OSD instead of the console
+
+`s926_fbprobe2.s` keeps the hook, the cave and the replay of the four prologue
+instructions, and replaces every internal `jal` with `jalr` as above.  It also
+drops the eCos console and the `0xBE18` register read for this round, so the
+only things that can fail are the OSD text API (proven by GPIOMON2) and the
+direct pixel write:
+
+* four lines drawn with `0x8064F0A8` itself at `x=10`, `y=80/104/128/152`,
+  guarded against re-entry by the cave's guard word, exactly like GPIOMON2:
+
+  ```
+  H xxxxxxxx    surface handle from 0x80A05034
+  B xxxxxxxx    pixel buffer base, object+0x60
+  W xxxx F xx   width, object+0x4C; format index, object+0x50
+  C xxxxxxxx    text-call counter
+  ```
+
+  Redrawn on the first text call and every 16th afterwards so later UI
+  redraws do not erase them.
+* then, only on the first call, four rows of colour bars at row 64 of the pixel
+  buffer with `pitch = width * 4`.  The paint runs **after** the four lines, so
+  if the direct write is what the box objects to the numbers are already
+  visible on the frozen screen.
+* guards on the paint: handle `< 0x10000000`, pixel base 4-byte aligned inside
+  `0x80000000..0x8FFFFFFF`, width `320..2048`.  Otherwise nothing is written.
+
+The `0xBE18` scan is not lost: the vendor display-init code at `0x803D7B60`
+reads and writes `0xBE18F0`, `0xBE18340`, `0xBE131360/0xBE131364`, so the block
+is alive and readable - it can go back in once the pixel path is proven.
+
+**Build.**
+
+```
+llvm-mc -triple=mipsel -mcpu=mips32 -filetype=obj s926_fbprobe2.s -o s926_fbprobe2.o
+llvm-objcopy -O binary --only-section=.text s926_fbprobe2.o s926_fbprobe2.bin
+python3 s926fw.py --zip2006 zip2006.exe hook AZ_S926_V2.35_UP_20-01-2024.bin \
+    work/v235_app.bin s926_fbprobe2.bin AZ_S926_V2.35_fbprobe2.bin \
+    --at 0x8064F0A8 --cave 0x80964300
+python3 s926fw.py spi W25Q64FV_az_america_s926.bin AZ_S926_V2.35_fbprobe2.bin \
+    W25Q64FV_az_america_s926_FBPROBE2.bin
+```
+
+| artefact | size | SHA-256 |
+|----------|------|---------|
+| `AZ_S926_V2.35_fbprobe2.bin` | 4,988,984 | `bcd8ce20eb3e5342c5de2304eb2427423b30b3bb1770ed353f8cbe2121db421e` |
+| `W25Q64FV_az_america_s926_FBPROBE2.bin` | 8,388,608 | `d287cf4149373b44419fd72b5838ed265adf5a36cd17c969192a1403cc61bcf7` |
+
+Payload 1032 bytes (cave has 1328), container parity `0xbfe266c1` (OK), stream
+3,267,424 -> 3,266,616.  Verified by unpacking: 215 words differ from stock,
+first `0x8064F0A8`, last `0x809646C4`; `0x8064F0A8` holds `j 0x80964300`
+(`0x082590C0`), the payload is byte-exact, the rest of the cave is stock zeros,
+and no word outside the hook word and the payload changed.  The SPI image
+differs from stock only inside flash `0x10000`..`0x3D0000`.
+
+**How to read it.** No console is needed: open a text page (`Installation >
+Antenna Setting`, USALS Setup, Patch Menu or Priority List) and look at rows
+80..152.  `H`/`B`/`W`/`F` are the answers; bars at row 64 mean the pixel buffer
+is the visible OSD plane.  If the box freezes with the four lines visible, the
+direct write is the problem and the next build should go through the graphics
+library instead.
+
+### 9.17 FBPROBE2 result, and FBPROBE3 - paint through the engine
+
+**What FBPROBE2 showed on the TV (2026-11-28).**  Four lines appeared for a few
+seconds and were then wiped by the next full-screen redraw; the UART was
+unchanged (that build has no console output at all):
+
+```
+H 04813D40
+B 00000000
+W 02D0 F 03
+C 00000001
+```
+
+Reading it: the handle is valid (`0x04813D40` -> object `0x84813D40`), the
+object really is the drawing surface (`+0x4C` = 720, `+0x50` = 3), but
+`+0x60`, the pixel buffer base, is **zero**.
+
+**Conclusion: there is no CPU-writable framebuffer behind this surface.**  The
+app does not render the UI into RAM and scan it out.  It fills and blits
+through the OSD engine (`0x8051F770` -> `0x8046E4F8` -> `0x3E4D78` ->
+`0x3E7360`), and `+0x60` is only meaningful for the software-surface class
+(`+0x8C` == 1), which this app does not use for the screen.  The earlier plan
+of writing pixels at `base + y*pitch` therefore has no address to write to, and
+`AZ_S926_V2.35_fbprobe2.bin` correctly painted nothing (its guards rejected a
+zero base).  The displayed `B` is not a bug in the probe - it is the answer.
+
+The lines vanished because the probe redrew them only on the first and every
+16th text call: a page change repaints the whole OSD, and the counter never
+reached 16 again while the new page was static.
+
+**FBPROBE3** (`s926_fbprobe3.s`, 940 bytes) drops the direct write and paints
+with the app's own rectangle API instead:
+
+```
+0x8051F770(x, y, w, h, colour)      # 5th argument on the caller's stack
+```
+
+which takes the same handle from `0x80A05034`, i.e. it goes exactly where the
+UI's own fills go.  Everything now runs on **every** text call, so the report
+refreshes instead of vanishing:
+
+```
+H xxxxxxxx    surface handle             (0x80A05034)
+B xxxxxxxx    object+0x60 pixel base     (expected 0)
+W xxxxxxxx    object+0x4C width
+F xxxxxxxx    object+0x50 format index
+C xxxxxxxx    object+0x8C format class   (1 = software/32bpp path)
+D xxxxxxxx    object+0x10 device object
+R xxxxxxxx    successful rect fills this call (0..4)
+V xxxxxxxx    text-call counter
+```
+
+lines at `x=10`, `y=64+24*i`, then four colour bands (`x=40`, `w=640`,
+`h=40`) at `y=260/320/380/440`: red, green, blue, white, painted with
+`0x8051F770`.  `R` counts the returned `1`s, so a silent failure is visible as
+`R 00000000` instead of having to guess whether anything was drawn.
+
+**Cave choice (changed).**  Cave `0x80964300` - which was fine for the 1032-byte
+FBPROBE2 - now fails with `app container grew to 0x3c0118, which overruns the
+next region at 0x3c0038`, although the payload shrank to 940 bytes: more
+confirmation that the vendor compressor is not monotonic in payload size.
+Caves `0x80964280/0x809642C0/0x80964340/0x80964380/0x80964400` (all inside the
+zero run `0x80964240..0x80964830`) build; this image uses `0x80964280`.
+
+**Build.**
+
+```
+llvm-mc -triple=mipsel -mcpu=mips32 -filetype=obj s926_fbprobe3.s -o s926_fbprobe3.o
+llvm-objcopy -O binary --only-section=.text s926_fbprobe3.o s926_fbprobe3.bin
+python3 s926fw.py --zip2006 zip2006.exe hook AZ_S926_V2.35_UP_20-01-2024.bin \
+    work/v235_app.bin s926_fbprobe3.bin AZ_S926_V2.35_fbprobe3.bin \
+    --at 0x8064F0A8 --cave 0x80964280
+python3 s926fw.py spi W25Q64FV_az_america_s926.bin AZ_S926_V2.35_fbprobe3.bin \
+    W25Q64FV_az_america_s926_FBPROBE3.bin
+```
+
+| artefact | size | SHA-256 |
+|----------|------|---------|
+| `AZ_S926_V2.35_fbprobe3.bin` | 4,988,984 | `15c0563e9b575e2eefeb513d381db2ba5b55b251f20fce0676e76e673322ac7b` |
+| `W25Q64FV_az_america_s926_FBPROBE3.bin` | 8,388,608 | `632a8330bb921e1a28864693c2f9b5d276d42a59b389ba6c67bbb1f98b19a11b` |
+
+Container parity `0x2f1f515a` (OK), stream 3,267,424 -> 3,267,080.  Verified by
+unpacking: 176 words differ from stock, all inside the hook word
+`0x8064F0A8` (holds `j 0x80964280`, `0x082590A0`) and the payload range
+`0x80964280..0x8096462C`; the payload is byte-exact and the rest of the cave is
+still stock zeros.
+
+**How to read it.**  Open any text page.  Expected: `R 00000004` and the four
+bands, with `D` non-zero and `C` the class.  Then:
+
+* `R 00000004` + bands visible -> the engine path works and is callable from
+  the text API; the next step is a single full-screen blit from our own buffer.
+* `R 00000004` + no bands -> the fills report success but land on a different
+  layer; the `0xBE18` register scan (9.15) goes back in to find the plane the TV
+  actually scans.
+* `R 00000000` -> the handle/format rejects our colour, or the fill needs a
+  different argument layout; the `D`/`C` values tell which surface it wanted.
+* box frozen with the numbers visible -> the rect API deadlocks inside the text
+  renderer; then blits have to come from a different hook.
+
+### 9.18 FBPROBE3 result, and FBPROBE4 - what `R` actually meant
+
+FBPROBE3 ran on the box.  `fbout2.txt` reads
+
+```
+H 04813D40
+B 00000000
+W 000002D0
+F 00000003
+C 00000009
+D EBC04000
+R 00000000
+V 00000002
+```
+
+**`V` is the text-call counter, nothing else.**  It starts at 1 on the first
+call of the hooked routine and goes to 2 on the second, which is exactly what
+was seen.  So the important message is not the number but its size: the routine
+at `0x8064F0A8` is a one-shot text draw that ran **twice** in total on that
+screen.  The full-screen repaints that wipe the report do not go through this
+entry point at all.  Hooking it can never produce a picture that survives a
+refresh; it can only sample state.
+
+**`R 00000000` is success, not failure.**  The wrapper the probe called,
+`0x8051F770`, ends with
+
+```
+8051f7c0: lw   $ra, 0x28($sp)
+8051f7c4: sltu $2, $zero, $2        # 1 if 0x8046E4F8 returned nonzero
+8051f7c8: jr   $ra
+```
+
+and `0x8046E4F8` returns an **error code**: `2` = engine flag at `0x809FFDAC`
+is not 1, `4` = w or h is zero, `6` = rectangle out of bounds, `0xB` = object
+canary (object+8) does not equal the handle, and otherwise the return of
+`0x3E4D78`, which is 0 on success.  Counting the returned `1`s therefore
+counted *errors*.  `R 00000000` means all four fills passed every gate and the
+engine accepted them.
+
+Also worth noting from the same dump: `C` and `D` are `1`/`00000000` on the
+first call and `9`/`EBC04000` on the second, so the descriptor at
+`0x84813D40` is not the same object over time - the UI re-points the surface
+between the two calls.
+
+So the remaining question is not "does the API accept a rectangle" (it does)
+but "does what it accepts reach the scanned plane".  FBPROBE4 asks that
+directly.
+
+**FBPROBE4.**  Instead of the wrapper it calls `0x8046E4F8` itself, argument
+layout from the wrapper body:
+
+```
+a0 = handle (0x80A05034), a1 = x, a2 = y, a3 = w
+0x10(sp) = h, 0x14(sp) = colour, 0x18(sp) = 0, 0x1c(sp) = 1,
+0x20(sp) = 0, 0x24(sp) = 0
+```
+
+and paints **one full-screen rectangle** (0,0,720,576, magenta) on every text
+call, then draws a seven-line report on top:
+
+```
+H xxxxxxxx    surface handle                  (0x80A05034)
+E xxxxxxxx    raw error code from 0x8046E4F8  (0 = accepted)
+C xxxxxxxx    object+0x8C
+D xxxxxxxx    object+0x10
+G xxxxxxxx    0x809FFDAC engine-ready flag    (must be 1)
+R xxxxxxxx    object+8 canary                 (must equal H)
+V xxxxxxxx    text-call counter
+```
+
+**Build.**
+
+```
+llvm-mc -triple=mipsel -mcpu=mips32 -filetype=obj s926_fbprobe4.s -o s926_fbprobe4.o
+llvm-objcopy -O binary --only-section=.text s926_fbprobe4.o s926_fbprobe4.bin
+python3 s926fw.py --zip2006 zip2006.exe hook AZ_S926_V2.35_UP_20-01-2024.bin \
+    work/v235_app.bin s926_fbprobe4.bin AZ_S926_V2.35_fbprobe4.bin \
+    --at 0x8064F0A8 --cave 0x80964280
+python3 s926fw.py spi W25Q64FV_az_america_s926.bin AZ_S926_V2.35_fbprobe4.bin \
+    W25Q64FV_az_america_s926_FBPROBE4.bin
+```
+
+Payload 884 bytes, no relocations.  Container parity `0x39671117`, stream
+3,267,424 -> 3,267,060.  Unpacked and compared with stock: 163 words differ,
+all at `0x8064F0A8..0x8064F0AC` (the `j` and its delay-slot `nop`) and inside
+`0x80964280..0x809645F4`; payload byte-exact, rest of the cave still zero.
+
+| artefact | size | SHA-256 |
+|----------|------|---------|
+| `AZ_S926_V2.35_fbprobe4.bin` | 4,988,984 | `415cd9b604ccf166a3aa33ef3775c36f657aa4169a94d1002c7cfb504d9b9ce7` |
+| `W25Q64FV_az_america_s926_FBPROBE4.bin` | 8,388,608 | `55cb8f7ec23fa3be6aa2ae32d9c1206c450065aeeb8db38a32c7d8742b6ad13a` |
+
+**How to read it.**
+
+* whole picture turns magenta -> the fill reaches the scanned plane; the only
+  problem left is *when* we paint, so the next build moves the paint to a later
+  hook.
+* bands still show only the seven lines, `E 00000000`, `G 00000001`,
+  `R` equal to `H` -> the engine accepted the fill and it lands on a plane the
+  TV does not show; then the `0xBE18` register scan (9.15) is the way to find
+  the plane actually being scanned.
+* `E 00000002` -> the engine-ready flag was not 1 at our call time; `E 0000000B`
+  -> our object decode is wrong even though the fields look plausible.
+* box frozen -> calling `0x8046E4F8` from the text renderer deadlocks on the
+  graphics lock `0x46B8C8`; the paint then has to move to another hook.
+
+### 9.19 FBPROBE4 result - the text hook cannot call the library, and FBPROBE5
+
+**Result: the box froze again**, on the standby clock screen with `22:00` at
+the bottom and nothing else drawn.  That is the last bullet of 9.18, and the
+reason is in the fill itself, not in the arguments.
+
+**Why it hangs.**  `0x8046E4F8` brackets everything it does with the surface
+lock:
+
+```
+8046e5fc: lw   $4, 0x14($21)     # lock id, from the surface object
+8046e600: jal  0x46b8c8          # acquire
+   ... clip, 0x3E4D78 x N, 0x46D4D8 ...
+8046e7dc: jal  0x46b908          # release
+```
+
+and `0x46B8C8` does `lw $4,8($4)` then `jal 0x4145E8` with `a1 = -1`, i.e. it
+waits **forever** for the semaphore.  The text draw path holds that same lock
+(`0x8066xxxx` / `0x8067xxxx` take `0x46B8C8` around their own surface work), so
+a fill issued from the `0x8064F0A8` hook waits on a lock its own task already
+owns: a straight self-deadlock.  Nothing is wrong with the fill arguments -
+`E 00000000` was already known from 9.18 - the *context* is unusable.
+
+Rule for the rest of this work: **no graphics-library call from inside the
+text renderer.**  Either paint from a context that does not hold the surface
+lock, or write the pixels yourself.
+
+**FBPROBE5.**  Hooks the single exit of the unlock helper instead:
+
+```
+8046b93c: jr    $ra
+8046b940: addiu $sp, $sp, 0x18
+```
+
+That address has exactly one incoming branch (`0x8046B920`, the early-out) and
+is reached along every path, so it is a safe single exit.  The hook overwrites
+those two words, so the payload undoes the `0x8046B908` frame itself
+(`$sp += 0x18`), saves `$v0` (that helper's return value), runs, and returns
+with `jr $ra`.
+
+Behaviour, per released lock:
+
+* at unlock counter 40 - draw the report **only** (no fill).  This proves the
+  new hook runs and is safe, and puts the field values on screen even if the
+  later fill hangs.
+* at counter >= `nextfill` (starts at 200, +200 each time) - one full-screen
+  magenta fill through `0x8046E4F8`, then the report.  At that instant the lock
+  has just been released, so the fill takes a free lock.
+
+Report, x=10, y=64+24*i:
+
+```
+H xxxxxxxx    surface handle                 0x80A05034
+W xxxxxxxx    object+0x4C width              (720 = sane surface)
+C xxxxxxxx    object+0x8C format class
+G xxxxxxxx    0x809FFDAC engine-ready flag   (must be 1)
+R xxxxxxxx    object+8 canary                (must equal H)
+F xxxxxxxx    raw fill result                (0 = accepted)
+V xxxxxxxx    unlock counter
+```
+
+A re-entry guard covers the fill and the report, because both take the surface
+lock and therefore re-enter the hooked exit; nested entries just return.
+
+**Build.**
+
+```
+llvm-mc -triple=mipsel -mcpu=mips32 -filetype=obj s926_fbprobe5.s -o s926_fbprobe5.o
+llvm-objcopy -O binary --only-section=.text s926_fbprobe5.o s926_fbprobe5.bin
+python3 s926fw.py --zip2006 zip2006.exe hook AZ_S926_V2.35_UP_20-01-2024.bin \
+    work/v235_app.bin s926_fbprobe5.bin AZ_S926_V2.35_fbprobe5.bin \
+    --at 0x8046B93C --cave 0x80964280
+python3 s926fw.py spi W25Q64FV_az_america_s926.bin AZ_S926_V2.35_fbprobe5.bin \
+    W25Q64FV_az_america_s926_FBPROBE5.bin
+```
+
+Payload 840 bytes, no relocations.  Container parity `0x2b4c3477`, stream
+3,267,424 -> 3,267,700.  Unpacked and compared with stock: 151 words differ,
+only `0x8046B93C..0x8046B940` (the `j` and its delay-slot `nop`) and inside
+`0x80964280..0x80964544`; payload byte-exact, the rest of the cave still zero.
+
+| artefact | size | SHA-256 |
+|----------|------|---------|
+| `AZ_S926_V2.35_fbprobe5.bin` | 4,988,984 | `c26fe3c87ce01f0a5db82a6a8eb8340405a991dcb8389d62413f2e0ec3213d08` |
+| `W25Q64FV_az_america_s926_FBPROBE5.bin` | 8,388,608 | `d756faa4ebb2cc2d645589d07841c0817108ea9935fd6d72741f857cec56e312` |
+
+**How to read it.**
+
+* report appears, `V` climbs past 40, and at `V` ~200 the whole picture goes
+  magenta -> the fill was only blocked by the lock; painting from an unlocked
+  context works, and the next step is to move the paint to a per-frame hook.
+* report appears but the box freezes at the fill (`V` will read 200 or just
+  past it) -> the lock was not the blocker; the wait is inside `0x3E4D78` or
+  the engine it drives, and the `0xBE18` register scan is the next move.
+* nothing appears and the box behaves normally -> `0x8046B908` is not called
+  on the screens being viewed; then the hook has to move to a path that is.
+* nothing appears and the box freezes immediately -> the exit hook itself is
+  unsafe (it runs from more contexts than expected); back it out and hook the
+  unlock *call site* inside one known caller instead.
