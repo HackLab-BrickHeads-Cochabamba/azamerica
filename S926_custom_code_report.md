@@ -1536,3 +1536,302 @@ only `0x8046B93C..0x8046B940` (the `j` and its delay-slot `nop`) and inside
 * nothing appears and the box freezes immediately -> the exit hook itself is
   unsafe (it runs from more contexts than expected); back it out and hook the
   unlock *call site* inside one known caller instead.
+
+## 9.58  v11–v15 on the box: every FS hook is fatal, so we pivot to a non-FS decoder (2026-12-01)
+
+### Hardware results
+
+- **v11** (`W25Q64FV_az_america_s926_OPENWATCH11.bin`, fopen entry `0x8066ADF0`, replay of the displaced `move $5,$4` only): hung at 22:00. Root cause was the destroyed delay-slot `jal 0x80669d70` at `0x8066AE10` (make.py zeroed it and v11 never re-issued it), so fopen's internal call was skipped.
+- **v12** (`W25Q64FV_az_america_s926_OPENWATCH12.bin`, same site, now replaying *both* the displaced `move $5,$4` and the delay-slot `jal` as a `j` with `$ra` pre-set to `0x8066AE14`): **hangs at 22:00** (reported 2026-12-01). The replay is correct, yet the box still dies. Conclusion: running our code *inside* `fopen()` is fatal in this context regardless of the replay — re-entrancy/calling context, not a missing instruction.
+- **v13** (call site `0x806AAEEC`, path copy + replay): hung at 22:00.
+- **v14** (call site `0x8057D0A0`): hung at 22:00.
+- **v15** (minimal count-only at `0x806AAEEC`, no path copy): boots, no hang, shows `V:13` (stale label — source still writes `'1'`/`'3'`) and `F:00000000`. The call site is never reached in the observed flow.
+
+### What this settles
+
+1. `fopen()` entry (`0x8066ADF0`) and its call sites are **not** usable observation points — every variant either hangs or never fires. The earlier conclusion (v10) stands: hooking FS entry/context is fatal here.
+2. The paint hook (`0x8051F770`, gated, DRAWLIVES-style guards) remains the only safe output channel, and the payload cave `0x80A68000` is intact.
+3. Therefore the next strategy is the one already proposed: hook a **non-FS** function that runs in a normal/paint-safe context when the USB Menu opens a file — the image/JPEG decoder.
+
+### Image-decoder reconnaissance (initial)
+
+JPEG/photo strings are present in `work/v235_app.bin`:
+
+- `_IMG_HwJpeg_McuDec_Coefficients_iDCT Timeout !!!!!!!!!!!!!!!!!!! ` at `0x80916E24`
+- `jpg type` at `0x8091874C`
+- `Photo View Mode` at `0x8092FA3C`, `Multi Pictures` at `0x80932740`, `Thumbnail` at `0x8092FA5C/6C/7C`
+- `JPEG_HW` / `JPEG_SW` at `0x80972888/90`, `JPU0` in the driver pool
+- `/dev/usbmass%ld/%ld/0` path format at `0x8091727C`
+
+**None of these addresses have direct `lui`/`addiu`/`ori` references** (xref/findref both return 0 hits), and none are stored as pointers anywhere in the image. They are reached through the SDK's string-ID tables (language tables at `0x80A06DC4`, `0x80A082A0`, …), i.e. by numeric string ID, not by address. So the decoder entry cannot be found by address xref; it must be located by (a) the JPU hardware register base it programs, (b) SDK call patterns, or (c) observing which functions fire while the USB Menu is on screen.
+
+First concrete lead: `0x80409580` (a small JPU-layer info helper) references the string table at `0x80911290/12A8` (`_LAYER_JPU_SCALE` region); and helpers around `0x8066FCA0` reference `JPEG_HW`/`JPEG_SW` (`0x80972888/90`) and `/INFO.RCD`. These are display/info helpers, not the decode entry, but they confirm the JPU path is live in this build.
+
+### Next step
+
+Build the next probe as a **count-only, no-dereference** hook (v10 discipline) on the most promising JPU/decode candidate, with the same three paint gates and one readout line, so a hang tells us "that site is fatal" and a rising counter tells us "that site fires in the USB Menu flow". Candidate selection requires one more static pass over the JPU register base and the SDK's function-pointer tables; the decoder entry is expected to be reached through those tables rather than by direct call.
+## 9.5  through 9.14 — GPIO / pad investigation (reconstructed from conversation memory, 2026-12-01)
+
+> NOTE: These sections were part of the uncommitted working copy of this report
+> and were accidentally destroyed during the 2026-12-01 session. They are
+> reconstructed here from the conversation record. Wording may differ from the
+> original but the technical content, numbers and conclusions are preserved.
+
+### 9.5  What this means for pin reuse
+
+- Free GPIO use is possible on the `0xBD0B0000` banks, but you must know which pad is bonded to what — the app image does not contain a readable pin/pad table, and `0xBD0B0000` writes only take effect on pads whose pinmux already selects GPIO mode.
+- Tuner pads: dedicated function, not usable as GPIO without changing pinmux (and it would kill tuning).
+- Card slot: 3-4 signal pads plus card-detect; giving up the reader frees them, but they are ISO-7816 pads (3.3/5 V, series resistors, pull-ups), and whether the SoC route is a hardware ISO-7816 block or bit-banged GPIO is still open.
+- To settle 9.4/9.5 the next concrete step is runtime, not static: hook a function that is known to run (the OSD text renderer used by the patched strings) and dump/scan the GPIO banks from the payload.
+
+### 9.6  Runtime GPIO probe (built, not yet flashed)
+
+`AZ_S926_V2.35_gpiomon.bin` / `W25Q64FV_az_america_s926_GPIOMON.bin` reuse the working OSD-text hook at `0x8064F0A8` (cave `0x80964240`, 472-byte payload `s926_gpiomon.s`). Once the UI is up, every 4th text draw updates one GPIO bank and advances to the next, so all eight banks cycle about every 32 draws:
+
+```
+0 xxxxxxxx      bank 0 input register, x=10 y=80
+1 xxxxxxxx      bank 1, y=104
+...
+7 xxxxxxxx      bank 7, y=248
+```
+
+The payload only reads `0xBD0B0004 + 0x38*n`, so no pad is driven and no direction/output register is written. It reads the banks itself instead of calling the SDK's pin API, so it works without a driver handle. The UI string table is left stock: anything that appears on screen comes from this payload.
+
+Firmware check: `parity` = `0xef756984` OK, decompressed app differs from stock only at the hook word and the cave, and the payload was exercised in Unicorn (one bank per call, correct lowercase hex, `$sp` balanced, bank index wraps 7 -> 0).
+
+**First hardware result (2026-11-26): nothing on screen at boot.** That is expected, not a sign that the pins have to be driven: all 21 call sites of the hooked API live in the menu/banner renderer (`0x8052xxxx`-`0x8055xxxx`, reached through the display task `0x8051B268` that the boot path starts at `0x803D3A54`), so the payload only runs while the receiver is drawing its own UI text - the plain TV picture draws none. The `64`-call warm-up in `s926_gpiomon.s` also delays the first paint. `s926_gpiomon2.s` (460 bytes) is the same probe without the warm-up (draws from the 8th text call, one bank per call, all eight lines filled within eight draws) and ships as `AZ_S926_V2.35_gpiomon2.bin` / `W25Q64FV_az_america_s926_GPIOMON2.bin` (SHA-256 `c26e5d527fe7d69151a6b8cf903f55c85014cf3fdc96ddb99691d3ef03b26825`, parity `0xb9214eee` OK, served app differs from stock only at the hook word and the cave).
+
+Static confidence for eight banks: the pin dispatcher at `0x80402318` rejects `a0 >= 8` and indexes an 8-entry jump table at `0x808D137C`, and pins are `bank*32 + bit` over the C,P,S,L,D,H,A,DSI pad groups.
+
+### 9.7  First hardware reading (2026-11-26, unit flashed with GPIOMON2)
+
+The table does render, but only on the pages that call the hooked text API: `Installation > Antenna Setting`, `USALS Setup`, `Patch Menu`, `Priority List`. Plain TV and the other menus draw no text through `0x8064F0A8`, so the overlay is invisible there. That matches the 21-call-site analysis in 9.6 and is the final confirmation that the hook works.
+
+One snapshot supplied by the operator (`pin_changes.txt`), card-detect switch connected and held:
+
+```
+C  (bank 0)  7E0400FF   bits 0-7, 10, 25-30
+P  (bank 1)  00000000   none
+S  (bank 2)  00000000   none
+L  (bank 3)  07B807B8   bits 3,4,5,7,8,9,10,19,20,21,23,24,25,26
+D  (bank 4)  2460BB14   bits 2,4,8,9,11,12,13,15,21,22,26,29
+H  (bank 5)  00000015   bits 0,2,4  (flat pins 160,162,164)
+A  (bank 6)  000000F3   bits 0,1,4,5,6,7
+```
+
+Bank 7 (DSI) is missing from the capture; its line is the last one painted (`y = 248`) and may be clipped at the bottom of the OSD area or erased by the menu repaint. `P` and `S` read all-zero (nothing bonded / nothing driving).
+
+Two things this snapshot cannot do by itself: it is one state only, so the switch bit cannot be isolated (a card-detect contact must move exactly one bit; the other banks must stay put). A second capture with the switch in the opposite position, or just the name of the digit that flips, settles it.
+
+C2/C3/C7 showed no activity on a meter. Expected: the CA stack keeps the ISO-7816 interface idle (no clock, RST low, I/O released) until it actually runs a card session - i.e. on a scrambled channel or in a CA/smart-card page - and a 3.3-5 MHz clock reads as a near-constant DC level on a multimeter anyway. If the reader is bit-banged from this GPIO block, one digit in one bank will look unstable while a card session runs; if every digit is rock steady, the ISO pads are dedicated function pads outside `0xBD0B0000` (same conclusion as the tuner in 9.3) and only card-detect is ours to use.
+
+Switch found on the GPIO block => the drive test is built for that single bank and bit, never for a blind sweep.
+
+### 9.8  Full 8-bank capture and the direction probe (GPIOMON3)
+
+Complete snapshot from the operator (card-detect switch connected):
+
+```
+C   (0)  7E0400FF      L (3)  07B807B8      H (5)  00000015      DSI (7) 00000000
+P   (1)  00000000      D (4)  2460BB14      A (6)  000000F3
+S   (2)  00000000
+```
+
+`P`, `S` and `DSI` read all-zero (nothing bonded / nothing driving). Live pad groups are `C`, `L`, `D`, `H` and `A`.
+
+Operator observations: zapping channels moves several bits at the same time in more than one bank (tuner/demod/panel traffic - those pads are in use), while the card switch moves bits one at a time.
+
+An input word alone cannot answer "can I drive this pad": it does not say whether the pad is an output, and writes only land on pads whose pinmux already selects GPIO. The out-enable register at `+0x00` (write site `0x80402308`, read site `0x804022f0` reads `+0x04`) does answer the first half. `GPIOMON3` is `s926_gpiomon2.s` extended to print both words per bank:
+
+```
+0 iiiiiiii dddddddd     i = input level, d = out-enable (1 = firmware drives it)
+...
+7 iiiiiiii dddddddd
+```
+
+Build: `s926_gpiomon3.s` (600 B) -> `s926_gpiomon3.bin` -> `AZ_S926_V2.35_gpiomon3.bin` (parity `0xb53ea25b` OK) -> `W25Q64FV_az_america_s926_GPIOMON3.bin` (SHA-256 `970f4ffd835f5c52da48deba7e7dc29ce4b399f1caa39cbbb68387f8aeb992fe`). Verified: served app differs from stock in 91 runs / 297 bytes, first `0x8064f0a8` (= hook word `0x08259090`, `j 0x80964240`), last `0x809643e7`, payload byte-exact at the cave, rest of the cave untouched.
+
+Reading: a `d` bit of 1 means the firmware already owns that pad (do not steal it). `d` = 0 plus a bit that never moves means an idle input and the best reuse candidate; the final proof is still write + meter.
+
+### 9.9  Direction words: what the firmware owns (2026-11-26)
+
+> SUPERSEDED - see 9.12. The two words printed by GPIOMON3 are not an input word and an out-enable word; they are the panel controller's last command word and its status word. Everything derived below from them, and the `e & ~d` interpretation in 9.11, is void.
+
+Second capture, now `n iiiiiiii dddddddd` (`i` = input level, `d` = out-enable):
+
+```
+0 7E0400FF 7E40AA00      4 2460BB00 000000A1
+1 00000000 000004C6      5 00000015 00000080
+2 00000000 00000000      6 000000F3 00000001
+3 07B807B8 00000000      7 00000000 00000000
+```
+
+`d` = 1 means the firmware has that pad's output driver enabled, i.e. the pad belongs to the firmware. Only 21 pads are driven in the whole 256-pad space:
+
+| bank | group | driven bits (`d`) | not driven | of those, input reads 0 |
+|------|-------|-------------------|-----------|--------------------------|
+| 0 | C   | 9,11,13,15,22,25,26,27,28,29,30 | 21 | 12: 8,10,12,14,16,17,19,20,21,23,24,31 |
+| 1 | P   | 1,2,6,7,10                      | 27 | 27 |
+| 2 | S   | -                               | 32 | 32 |
+| 3 | L   | -                               | 32 | 18: 0,1,2,6,11,12,13,14,15,16,17,18,22,27,28,29,30,31 |
+| 4 | D   | 0,5,7                           | 29 | 19 |
+| 5 | H   | 7                               | 31 | 28 |
+| 6 | A   | 0                               | 31 | 26 |
+| 7 | DSI | -                               | 32 | 32 |
+
+The other column is just as informative: pads that are not driven but read 1 (`C` bits 0-7 and 18, `L` bits 3,4,5,7,8,9,10,19,20,21,23,24,25,26, `D` bits 8,9,11,12,13,15,21,22,26,29, `H` 0,2,4, `A` 1,4,5,6,7) are held high by something on the board - a key matrix, a detect contact, an interrupt line, a chip's output. They are in use even though the SoC is not driving them, so they are the worst candidates. The best candidates are the 194 pads that are neither driven nor pulled high.
+
+`d` alone still does not prove a pad is usable: the out-enable bit only has an effect if that pad's pinmux selects GPIO. That is what section 9.11 measures.
+
+### 9.10  "Disable the smartcard and the tuner to get all pins" - what that can and cannot buy
+
+It cannot buy the tuner pins. The tuner/demod sits on the 2WS bus (`0xBD080000`) and the SDK I2C controllers, and those pads are dedicated function pads muxed outside `0xBD0B0000` (9.3). "Disabling" the tuner in firmware stops the traffic; it does not hand the pad back, because pad ownership is set by the pinmux, not by which driver is running. The same is true of the smart-card pads: the driver pool has no ISO-7816 controller (9.4), so the reader is either bit-banged through this GPIO block or wired to fixed-function pads, and in both cases stopping the CA stack only ends the traffic.
+
+Even if the pinmux were flipped, those nets are still routed to the tuner chip and the card connector. An output would drive the tuner's input pin (usually harmless, but the tuner keeps loading the net), and you still cannot route the pad to a new connector - the pad is under the SoC, not on a free header.
+
+What "disabling" does buy is real, just smaller: every pad the firmware stops touching becomes a pad you can drive without a fight, and the CA/tuner tasks stop polling pins (which removes spurious reads of your new inputs). That is worth doing after the usable set is known, not instead of measuring it.
+
+So the practical goal is not "all 256 pads": it is the subset that is (a) in GPIO mode, (b) not driven by the firmware, (c) not held by another chip. (c) came out of 9.9, (b) too; (a) is measured next.
+
+### 9.11  GPIOTEST - does the pad follow the latch?
+
+> SUPERSEDED - see 9.12. The hardware run returned `e = 00000000` for all eight banks, which 9.12 explains: there is no 32-pad latch behind `0xBD0B0000 + 0x38*n` to follow.
+
+Payload `s926_gpiotest.s`, same hook `0x8064F0A8`, same cave `0x80964240`. One bank per OSD text call:
+
+```
+0 eeeeeeee dddddddd      e = pads that followed the latch (GPIO mode, free)
+...                      d = out-enable word (firmware-driven pads)
+7 eeeeeeee dddddddd
+```
+
+Per pad with `d` bit = 0:
+
+```
+dir |= mask;  latch |= mask;  read in  -> hi
+              latch &= ~mask; read in  -> lo
+dir &= ~mask; latch = original
+echo bit = (hi == 1) && (lo == 0)
+```
+
+i.e. the pad is driven for a few hundred nanoseconds, both levels are read back, and the original `dir`/`latch` values are written back. A `1` in `e` means the pad really is a GPIO output and nothing is fighting it. A `0` means either the pinmux selects another function (the usual case for tuner/CA/video pads) or something on the board holds the net - both mean "do not use".
+
+Contention is momentary by construction, so this is not the blind sweep that was ruled out; nothing stays driven after the call.
+
+Build: `s926_gpiotest.bin` 756 B -> `AZ_S926_V2.35_gpiotest.bin` (parity `0x6316b930` OK) -> `W25Q64FV_az_america_s926_GPIOTEST.bin` (8,388,608 B, SHA-256 `df6e39f5ec4b87fa22a531f706480c262ebc25f67707f75952c2ddc2cf6370f1`). Verified: 115 runs / 392 bytes vs stock, first `0x8064f0a8` (`d8ffbd27` -> `90902508`), last `0x80964483`, payload byte-exact at the cave.
+
+Reading the result: the `e` word is the usable-pad map of that bank. Compare it with the `d` word; `e & ~d` is the set of pads that are GPIO-mode and free. Then, to make sure a pad is not the card reader, open a CA page or insert a card and check that its `d` bit does not appear - if the CA stack bit-bangs the reader, the reader pads switch to output only during a card session.
+
+### 9.12  Correction: `0xBD0B0000` is the panel controller, not a 256-pad GPIO array
+
+Third capture (`pin_changes_3.txt`, `n eeeeeeee dddddddd`):
+
+```
+0 00000000 7E40AA00      4 00000000 000000A1
+1 00000000 000004C6      5 00000000 00000080
+2 00000000 00000000      6 00000000 00000001
+3 00000000 00000000      7 00000000 00000000
+```
+
+The `d` column is byte-for-byte the `d` column of 9.9 and the `e` column is uniformly zero. That is not "no pad follows the latch": it is the same two registers read again, and the momentary drive never reached anything because `+0x00`/`+0x04`/`+0x08` are not direction/level/latch registers.
+
+**Proof that `+0x00` holds a command word.** `0x80401248` takes one flag, builds the literal `0x7E40AA00` (flag set) or `0x7E405500` (flag clear) and calls `0x80401228` -> `0x80402308`, which is `sw $4, 0($0xBD0B0000)`. The `d` word captured on every run, `0x7E40AA00`, is that literal read back - the register returns what was last written to it.
+
+**Proof that `+0x04` is a protocol response, not pad levels.** The app reads it (`0x804022f0`) into a stack slot and feeds the word to `0x80401280`, a decoder that dispatches on the top byte (`0x7E`) and then on the second byte (`0x02`, `0x04`, `0x09`, `0x0F`, `0x40`, `0xF0`, `0xF1`, ...), with a 41-entry handler table at `0x808D12D8`. `0x80401418` builds the outbound word the same way: `0x7E000000 | (reg << 16) | (arg << 8) | arg`. The captured input word, `0x7E0400FF`, carries the same `0x7E` prefix. So the block is a command/response interface, and `0x7E` is its opcode class.
+
+**What the block actually is.** A front-panel (display + key + lamp) controller:
+
+| offset | meaning | evidence |
+|--------|---------|----------|
+| `0x00` | command word (`0x7E....`) | `0x80402308` write site; `0x80401248` literal |
+| `0x04` | status/response word | `0x804022f0` read, decoded at `0x80401280` |
+| `0x08` | control flags, bit 0 and bit 8 | `0x80402270`/`0x80402290`, `0x804022d0` |
+| `0x10` | display on / brightness, `value << 7` | `0x8041F0B0` |
+| `0x14` | display timing (`0x0783xxxx`, `0x2387`) | `0x8041F050` |
+| `0x18`,`0x1C` | display enable bits | `0x8041F0F0`, `0x8041F130` |
+| `0x90`,`0x94`,`0x98` | 7-segment nibble ports (4 digits x 3 bits) | `0x8041EE70` |
+| `0x9C` | 12-bit lamp/relay latch, `n < 12`, RMW set/clear | `0x8041ECF0` |
+| `0xA0` | 12-bit line register, bit test, `AND 0xFFF` (read as a pin level; not a key word - 9.23) | `0x8041EE18` |
+| `0xA4` | 12 packed level/PWM fields (shift/width from table `0x80A0BAA0`, 3 bytes per channel) | `0x8041ED38` |
+| `0xA8` | flag register, set/clear by mask | `0x8041EC80`, `0x8041ECA0` |
+| `0xAC` | plain word register, read/write | `0x8041ECC0`, `0x8041ECD8` |
+
+Stage-1 has the same 12-bit helpers at `0x8000A3E8` (write `0xBD0B009C`) and `0x8000A430` (write `0xBD0B00A0`), both with `sltiu $2,$4,0xc` - twelve channels, exactly.
+
+The SDK "GPIO" driver on this die is a thin pin-owner layer in front of this block: `0x803F7010` initialises 20 line descriptors of 16 bytes at `0x80ACC958`, task `0x803F7B20` walks them, and the actual set/get ends in the 12-bit helpers above (`0x8041ECF0`, `0x8041EE18`), with the pin index checked against `0x29`. There is no 32-bit-per-group direction/latch array here.
+
+**Consequences.**
+
+- There is no 256-pad array and therefore no "194 free pads"; 9.9 and 9.11 are void. `GPIOTEST`'s all-zero echo is the correct result and it confirms this model rather than contradicting it.
+- The real reusable resource on this block is the **12 lamp bits at `0x9C`** (plus the 12 level fields at `0xA4`). A S926 front panel is a 4-digit 7-segment display plus a few keys, so most of the twelve are very likely unconnected or spare - and the three unused pins on the display connector, two of which reach the SoC through a resistor pack, are exactly the sort of net a spare lamp/key line would be on.
+- Those pins are output-only lamp sinks/sources driven by the panel block, not general-purpose bidirectional pads; the pinmux for them is not exposed by any register the firmware touches.
+
+### 9.13  PANELTEST - dump the block and sweep the twelve lamp bits
+
+`s926_paneltest.s` -> `s926_paneltest.bin` (743 B), same hook (`0x8064F0A8`) and cave (`0x80964240`). Every OSD text call paints, most important line first (the bottom of the OSD area can be clipped, 9.8):
+
+```
+LAMP ALL ON      or LAMP ALL OFF
+9C XXXXXXXX      <- also written by the payload
+A0 XXXXXXXX
+90 XXXXXXXX
+94 XXXXXXXX
+98 XXXXXXXX
+A4 XXXXXXXX
+A8 XXXXXXXX
+```
+
+and forces `0xBD0B009C` to `0xFFF` for 2048 text calls, then to `0x000` for the next 2048, so a multimeter on a spare connector pin sees a long static window in each state while the last line says which state is active. A pin that follows that line is one of the twelve lamp outputs.
+
+Build and verify:
+
+```
+llvm-mc -triple=mipsel -mcpu=mips32 -filetype=obj s926_paneltest.s -o s926_paneltest.o
+llvm-objcopy -O binary --only-section=.text s926_paneltest.o s926_paneltest.bin
+python3 s926fw.py --zip2006 zip2006.exe hook AZ_S926_V2.35_UP_20-01-2024.bin \
+    work/v235_app.bin s926_paneltest.bin AZ_S926_V2.35_paneltest.bin \
+    --at 0x8064F0A8 --cave 0x80964240
+python3 s926fw.py spi W25Q64FV_az_america_s926.bin AZ_S926_V2.35_paneltest.bin \
+    W25Q64FV_az_america_s926_PANELTEST.bin
+```
+
+| artefact | size | SHA-256 |
+|----------|------|---------|
+| `AZ_S926_V2.35_paneltest.bin` | 4,988,984 | `3c89976aa6ebd9b169cc45d6be34704789ec80d385ad09b3b974ff59124a81e0` |
+| `W25Q64FV_az_america_s926_PANELTEST.bin` | 8,388,608 | `ca881230d1c173d1978b7b238a380c7d3b5ab8af7165e141e42d739f9fb65b55` |
+
+Container parity `0xc5f1bacf`. Verified by unpacking the built container and diffing against `work/v235_app.bin`: 398 bytes differ, first `0x8064F0A8` (`d8ffbd27` -> `90902508`, `j 0x80964240`), last `0x80964525`, the 743 payload bytes are byte-exact at the cave and the rest of the cave is untouched.
+
+Size limit: the app container is spliced into a fixed region, so the recompressed stream must not exceed the stock 3,267,424 bytes (`hook` errors with `app container grew to ..., which overruns the next region`). 763 bytes of payload overflowed by 4 bytes; 743 fits (3,267,380).
+
+How to read it: note the value of `9C` and the last line, put the meter on each of the three spare connector pins against ground, and record the level in both states. A pin that is high in `LAMP ALL ON` and low in `LAMP ALL OFF` is lamp bit *n*; `9C` tells you which bits the firmware itself keeps set (those are in use), and a bit that never appears in `9C` on any menu page is free.
+
+### 9.14  I2CKEY - send key events out on the tuner bus
+
+Goal: with an Arduino on the demod's SDA/SCL, learn which remote/panel button was pressed without decoding the IR receiver at all.
+
+**Panel event queue.** `0x80401280` decodes the panel controller's `0x7E..` words and pushes two classes into a 16-entry ring with `0x80400AA0(word)`:
+
+| reg byte | action |
+|----------|--------|
+| `0x02` | `0x804013C4` pushes the whole word, clears a flag at `0x80A09D89` |
+| `0x04` | `0x8040136C` pushes the whole word |
+
+`0x80400AA0` is a 15-instruction leaf function - no calls, no stack.
+
+### 9.55  through 9.57  openwatch v8–v10 on the box (reconstructed summary)
+
+- **v8** dropped the DRAWLIVES8 draw guards and went black; the guards are mandatory (v9 adds them back).
+- **v9** (`0x80770538` `open()` hook) fatal: KSEG0-only guard let unmapped KSEG0 pointers fault inside `open()`. The app's `open()` is also entered very early, before the gated paint can confirm anything.
+- **v10** (count-only `open()` hook, no dereference, no stack frame of its own, only `$t6/$t7/$t8` touched): still died. Conclusion: hooking `0x80770538` at all is fatal in this context. Abandon the watcher and observe from a different site.
+
+Build artefacts recorded at the time: payload `s926_openwatch10.bin` 640 B (64-byte leading phase shim, k=6) SHA-256 `d4d93ef0c1ba4a723de35ad24bebf2b872e5626d69b9678507a4c7e558a6ae53`; container `AZ_S926_V2.35_openwatch10.bin` 4,988,984 B, parity `0xF19C3D56` stored == computed, stream 3,266,548 B (876 B under the 3,267,424 limit). Verified offline (`work/v10/verify.py`): hooks `0x80770538` -> `0x80A68018` and `0x8051F770` -> `0x80A6806C` with nop delay slots, delay service stock, payload byte-exact at `0x80A68000` ending `0x80A68280`, 398 differing bytes all inside the two hooks and the blob. SPI image `W25Q64FV_az_america_s926_OPENWATCH10.bin` 8,388,608 B SHA-256 `fa12577232d1a98b7a0eb9bbe6a3a1ec796d53e09f752fc5a38ee4554a95214d`.
+
+Readout definition for v10: `V:10 O:xxxxxxxx P:xxxxxxxx` where `O` = open() calls and `P` = calls whose `a0` is in KSEG0 (0x80000000..0x81FFFFFF). Cases: O climbing & P close to O => string read was the fatal part (next step bounded read); O climbing & P:00000000 => args are not pointers, `0x80770538` is not `open` (next target `fopen` `0x8066ADF0`); O:00000000 => entry not called on boot/GUI path; box dies again => hooking `0x80770538` at all is fatal.
+
+### 9.56  v11 design (fopen entry hook, replay fix)
+
+v11 abandoned the `open()` watcher and observes the higher-level `fopen()` at `0x8066ADF0` (after the NULL-path check), where the displaced instruction is one `move $5,$4`. v11 hung because its hook zeroed the delay-slot `jal` at `0x8066AE10` and never re-issued it. v12 fixes this by replaying both the displaced `move $5,$4` and that `jal` (as a `j` with `$ra` pre-set to `0x8066AE14`). No FS calls are made by us. Paint: same three gates as v10, one line at (10,270), readout `V:11 F:<fopen calls> U:<usbmass paths>`.
+
+v12 (fopen entry) hangs at 22:00 — see §9.58. v15 (minimal count-only at call site `0x806AAEEC`) boots with `V:13` (stale label) and `F:00000000` (call site never hit in observed flow).
+
