@@ -2269,3 +2269,322 @@ jump targets ok: 8
 * `T:0005` or `T:0009` with a rising `R:` but a frozen `C:` -> the task is
   spinning while the UI stopped painting; press remote buttons to confirm the
   box is alive, then shorten the 300-paint wait.
+
+## 9.71  v20 hardware result and its real bug: unaligned `ptab`
+
+The v20 readout was reproduced twice and stopped at:
+
+```
+V:20 S:00CC T:0004 C:0138 R:0000 H:00000000 N:00000000 M:0000
+```
+
+`C:0138` (312) is exactly the end of the `T:0004` 150-paint wait, so the
+sequence is: the paint at `C=312` showed `T:0004`; the task then ran (lower
+priority than the display task), entered `retry`, incremented `R` to 1, set
+`T:0005`, and died on the **first instruction of `try_loop`**. `R:0000` is on
+screen only because no paint happened between the increment and the death.
+
+That first instruction is:
+
+```
+addiu $t0, $s0, ptab-base
+sll   $t1, $s2, 2
+addu  $t1, $t1, $t0
+lw    $t0, 0($t1)        <-- fault
+```
+
+In the first v20 build `ptab` landed at payload offset `0x719`, which is **not
+word aligned**. MIPS32 `lw` requires a 4-byte-aligned address; an unaligned
+load raises an Address Error exception, and on this box that is an instant
+silent hang (no UART dump), exactly the observed behaviour. v19 never had this
+because it used no path table.
+
+Fix: `.align 2` before `ptab`, and hard assertions in the build for every
+word-sized symbol (`ptab`, `attempts`, `buf`, and in v21 `want`/`drawn`/
+`tstage`). The rebuilt aligned v20 has `ptab` at `0x72c`; v21 at `0x6fc`.
+
+## 9.72  v21: self-identifying probe without paint-count waits
+
+The frozen-frame lag makes a count-based probe unable to say *which* path
+killed the box: the screen always shows the last frame that was presented, not
+the step the task was on when it died. v21 replaces paint counting with a
+render handshake:
+
+* the task publishes `tstage = token` and `want = token`, then spins on
+  `drawn == token`;
+* the paint hook calls `draw_status` every 4th call; `draw_status` stores
+  `want` into `drawn` **after** the fill and all three text calls have
+  returned.
+
+Because the task runs at priority 28 (below the display task), it cannot
+observe `drawn == token` until the display task has yielded, i.e. after the
+frame carrying the token has been presented. Before every risky call the token
+is therefore already on screen:
+
+| `T:` | meaning |
+|---|---|
+| `0001` | thread entered |
+| `0100`..`0107` | about to `fopen(ptab[T-0x100])`; the path is on screen |
+| `0007` | a path opened, `fread` 64 bytes in progress |
+| `0008` | **FOUND**, parked, fd closed |
+| `0009` | round finished with no hit; next round starts on the next paint |
+
+Readout (band `(6,262)` 420x120), three lines:
+
+```
+V:21 S:<hook stage> T:<task stage> C:<hook calls> R:<rounds>
+H:<last fopen rv> N:<last fread rv> M:<hit mask>
+D:<first data word>          (44415749 = "IWAD")
+```
+
+There is no `wait_paints` call left in the payload. The old `T:0001`/`0002`/
+`0003`/`0004` staging is gone: task-side drawing was only ever needed to prove
+the renderer call was safe (v19), and the handshake now does the pacing.
+
+Path table and mask bits are unchanged from §9.68.
+
+### Build
+
+```
+k=21  payload=2012  stream=3266980  margin=+444
+parity stored 0x51b5eaa1 == computed
+round-trip ok
+app diff words 379, outside hooks/payload 0
+jump targets ok: 9
+```
+
+Artefacts:
+
+| file | size | SHA-256 |
+|---|---|---|
+| `AZ_S926_V2.35_usbprobe21.bin` | 4,988,984 | `42e65be11bf5f82a0e75cdf3a3097dfa1d7cbc856114670a9ab94899ef79e3f9` |
+| `W25Q64FV_az_america_s926_USBPROBE21.bin` | 8,388,608 | `4c507163a69abcd9681ed9ff3790b8e8c5fe94a852a9434eafd26c889ad4538a` |
+
+### How to read the next run
+
+* If the last frame is `T:010i` and the box is dead, path `i` is the culprit;
+  the alignment class of bug is ruled out by the build assertions.
+* If the box is alive and `T:` does not advance, press the remote once: the
+  handshake only advances when the hook paints.
+* `T:0008 N:00000040 M:<bit> D:44415749` means the WAD is reachable; the next
+  build can do the full read.
+* `T:0009` repeating with `H:FFFFFFFF` means no path opened; mount the stick
+  (USB menu) and the next round will pick it up, or move to the raw
+  `/dev/usbmassN/M/0` route in §9.70.
+
+## 9.73  v21 hardware result: WAD found, path confirmed
+
+The v21 image was flashed and run with the stick inserted and the USB menu
+opened.  The readout settled at:
+
+```
+V:21 S:00CC T:0008 C:0034 R:0001
+H:00000003 N:00000040 M:0040
+D:44415749
+```
+
+(The on-screen `N`/`D` glyphs were transcribed as `:`/`0:` in the report of
+the run; the values are the ones above.)
+
+Interpretation, field by field:
+
+| field | value | meaning |
+|---|---|---|
+| `T:0008` | found | the task took the success branch and parked |
+| `H:00000003` | fd 3 | `fopen` returned a real descriptor, not `-1` |
+| `N:00000040` | 64 | `fread` returned all 64 requested bytes |
+| `M:0040` | bit 6 | path index 6 matched |
+| `D:44415749` | `"IWAD"` | the first four bytes of a real WAD |
+| `R:0001` | round 1 | it succeeded on the very first pass |
+| `C:0034` | 52 | the handshake needed only ~13 hook draws |
+
+Path index 6 is the **relative** entry:
+
+```
+p6: .asciiz "DOOM.WAD"
+```
+
+So the absolute candidates (`/udska1/DOOM.WAD`, `/udska1/files/...`,
+`/udska1/download/...`, `/udska0/...`, `/udskb1/...`, `/usb/...`) all failed,
+while the bare name succeeded.  This is a decisive result about the VFS:
+
+* `/udska1` is **not** the directory the app exposes to `fopen` after the USB
+  menu is entered; the pointer table at `0x80A05824`/`0x80A05828` is used for
+  menu-internal path construction, not as a VFS root.
+* The app changes its **current working directory** to the mounted USB
+  directory when the USB menu is opened (or the USB filesystem is mounted over
+  the cwd).  Relative names therefore resolve to the stick; absolute
+  `/udska1/...` names do not.
+* Consequence for the port: the loader must either run while the cwd is the
+  USB directory (i.e. after the USB menu has been entered) or resolve the
+  current directory first.  Using `DOOM.WAD` relative is the proven route.
+
+This also explains why the v19/v20 absolute probes always returned `H:-1`
+even with the stick present: the path was wrong, not the FS call.
+
+The handshake behaved exactly as designed: the last frame names the step that
+was reached, and the box survived all eight `fopen` attempts plus the
+`fread`/`fclose` pair.  The unaligned-`ptab` class of fault is gone.
+
+### What is now proven
+
+1. A thread created from the paint hook can run the app's FS stack.
+2. `fopen`/`fread`/`fclose` from that thread are safe, including a miss
+   (`H:-1`) and a hit (`H:3`).
+3. The USB WAD is reachable as relative `DOOM.WAD` once the USB menu has
+   mounted the stick.
+4. `D:44415749` confirms the first sector is a valid IWAD header.
+
+The next build can drop the path bisect and go straight to the full read.
+
+## 9.74  Memory map for the WAD buffer, and v22 (full read)
+
+### The app's pools
+
+The init routine at `0x803D4948` creates four zones through `0x46AD38` and then
+hands the last one to `malloc`:
+
+| call | size argument | name | handle/global |
+|---|---|---|---|
+| 1 | `0x03933333` (57.2 MB) | `VPool` | `0x80A9A134` |
+| 2 | `0x00033333` (205 KB) | `PlatPool` | `0x80A9A128` |
+| 3 | `0x00199999` (1.6 MB) | `APool` | `0x80A9A124` |
+| 4 | `0x02C00000` (44.0 MB) | `AppPool` | `0x80A9A120` |
+
+`0x804EC530` stores the AppPool handle into both `0x80A01760` and
+`0x80A01764`. `0x804EC5B8` returns `*(0x80A01764)`, and `0x8051F0A8` is the
+malloc wrapper:
+
+```
+0x8051F0A8(size)  -> 0x8046AF88(heap=*(0x80A01764), size, -1, &out)
+0x8051F0E8(ptr)   -> free
+```
+
+So the general heap is **44 MB**, and an 11 MB allocation is about a quarter of
+it. This is the buffer to use.
+
+### The app's whole-file loader is not usable as-is
+
+`0x806AB510(path, arg2)` does exactly the right first half:
+
+1. `fopen(path, "r")` (mode string `0x8093A994` = `"r"`),
+2. `0x8066B438(path)` for the size,
+3. `malloc(size)`,
+4. `fread(buf+off, 1, 0x400, fd)` until the whole file is read, with a small
+   6-iteration settle loop after each chunk,
+5. `fclose(fd)`.
+
+But it then allocates a `0xAF0`-byte context and parses the file with a
+format-specific routine, so it is not a generic "load into RAM" call. v22
+reproduces only steps 1–5 and adds its own verification.
+
+`0x8066B438(path)` itself opens the file with `0x80770538`, seeks to the end,
+closes it, and returns the 64-bit size in `$v0`/`$v1` (0 on failure). It is the
+app's own helper, used by the loader above.
+
+### v22
+
+Fixed path `DOOM.WAD`, no path table:
+
+```
+size = 0x8066B438("DOOM.WAD")
+fd   = fopen("DOOM.WAD", "r")
+buf  = malloc(size)
+loop: fread(buf+off, 1, 0x400, fd) until off == size
+fclose(fd)
+xor  every 32-bit word of buf
+```
+
+Stages: `T:0201` size ok, `T:0202` fopen ok, `T:0203` malloc ok, `T:0204`
+reading, `T:0205` read finished, `T:0008` loaded/verified, `T:0BAD` failed
+(buffer freed, next round starts on the next paint).
+
+Readout:
+
+```
+V:22 S:.... T:.... C:.... R:....
+Z:<file size> P:<malloc pointer>
+N:<bytes read> D:<first word> X:<xor of all words>
+```
+
+Expected for the stock `DOOM.WAD` (11,159,840 bytes, SHA-256
+`ff2c301b…951902`):
+
+```
+Z:00AA4920  N:00AA4920  D:44415749  X:2C0FCF71
+```
+
+`X` is the XOR of every 32-bit little-endian word in file order, so it is
+independent of the `fread` chunking.
+
+### Build
+
+```
+k=24  payload=2149  stream=3267076  margin=+348
+parity stored 0x5252f110 == computed
+round-trip ok
+app diff words 408, outside hooks/payload 0
+jump targets ok: 13
+```
+
+Artefacts:
+
+| file | size | SHA-256 |
+|---|---|---|
+| `AZ_S926_V2.35_wadload22.bin` | 4,988,984 | `ba79d38806fa5de99b671383a818bffda1d815ee1c286ad6fc228469e024cbf5` |
+| `W25Q64FV_az_america_s926_WADLOAD22.bin` | 8,388,608 | `7816cdc0c82842e0327eb7fae7447521d88134ecf9322908996c21ff08423cb7` |
+
+### How to read the v22 run
+
+* `T:0204` frozen and the box alive -> the read is in progress (press once to
+  see `N:` progress) or the USB stack is stalled.
+* `T:0205` with `N` < `Z` -> short read; `X` will not match and the next round
+  retries from zero.
+* `T:0BAD` at boot is expected until the USB menu has been opened: the task
+  starts before the cwd is the stick, the size query returns 0, and each
+  remote press drives one retry.
+* `T:0008` with `N:00AA4920 D:44415749 X:2C0FCF71` -> the full WAD is in RAM
+  at the address shown in `P:`. That is the buffer the Doom engine must use.
+
+## 9.75  v22 hardware result: the whole WAD is in RAM (2026-12-02)
+
+The v22 image was flashed (verify OK) and run with the stick inserted. The
+overlay read, transcribed exactly:
+
+```
+V:22 S:00CC T:0008 C:0240 R:0001
+Z:00AA4920 P:86342510
+N:00AA4920 D:44415749 X:2C0FCF71
+```
+
+Every field matches the host-side reference:
+
+| field | value | meaning |
+|---|---|---|
+| `Z` | `00AA4920` | `0x8066B438("DOOM.WAD")` returned 11,159,840 |
+| `P` | `86342510` | `malloc(0xAA4920)` returned `0x86342510` |
+| `N` | `00AA4920` | every byte was read |
+| `D` | `44415749` | first word is `IWAD` |
+| `X` | `2C0FCF71` | XOR of all 2,789,960 words equals the file |
+
+`R:0001` means the first attempt already saw the mounted stick, so the task
+was created after the USB menu had set the cwd (or the first retry landed
+after the mount). `C:0240` is the paint-hook counter at the moment of the
+success frame.
+
+### What this proves
+
+* `malloc` from the AppPool can hand out an 11 MB block: the returned pointer
+  `0x86342510` lies inside the 44 MB `AppPool`, and `0x86342510 + 0xAA4920 =
+  0x86DE6E30` is still below the 128 MB DRAM top (`0x88000000`).
+* The app's `fread` (`0x8066B2A8`) works from a foreign task for the whole
+  file, in 0x400-byte chunks, with the relative path `DOOM.WAD`.
+* The read is content-correct end to end, not just a byte count.
+
+### The WAD contract for the port
+
+The Doom engine must take its WAD from **`0x86342510`**, not from the file
+system. The buffer is owned by our task and is not freed on success (the task
+parks at `T:0008`). If a later build reloads the WAD, the address can differ;
+the loader must publish it (as `P:` does here) and the engine must receive it
+as an argument rather than hard-code it.
