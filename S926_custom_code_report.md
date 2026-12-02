@@ -1835,3 +1835,437 @@ v11 abandoned the `open()` watcher and observes the higher-level `fopen()` at `0
 
 v12 (fopen entry) hangs at 22:00 — see §9.58. v15 (minimal count-only at call site `0x806AAEEC`) boots with `V:13` (stale label) and `F:00000000` (call site never hit in observed flow).
 
+
+## 9.59  v16/v17: stop hooking FS, run our own task (2026-12-01)
+
+After `0x80770538` (`open`) and `0x8066ADF0` (`fopen`) proved fatal as *hook
+sites*, v16/v17 changed the question: instead of observing the app's FS calls,
+create an **own thread** from the first gated paint and let *it* do the file I/O.
+The paint hook stays the only entry point (the one channel that has never
+killed the box); the new thread starts with a clean, normal context.
+
+### Call semantics corrected
+
+| address | function | signature |
+|---|---|---|
+| `0x8066ADF0` | `fopen` | `(path, mode)`; `"r"` -> flags 1; returns fd or `-1` |
+| `0x8066B2A8` | `fread` | `(buf, size, count, fd)` |
+| `0x8066B278` | `fwrite` | `(buf, size, count, fd)` |
+| `0x8066AF18` | `fclose` | `(fd)` |
+| `0x8066B438` | path -> size | `(path)` |
+
+v16 used `0x8066B278` (fwrite) as the read call; v17 corrected it to
+`0x8066B2A8`. `0x8066B278` wraps `0x4647C8 -> 0x771240` (the op=2 write path of
+`0x771010`), `0x8066B2A8` wraps `0x4647A0 -> 0x771210` (op=1, read).
+
+### Task create
+
+`0x8046BA38(entry, arg, stack_size, priority, [sp+0x10]=name, [sp+0x14]=1)`
+returns the thread object, or 0 while the kernel global `0x809FFD9C` is zero
+(i.e. the scheduler is not up yet). It masks the priority with `0xff`,
+rejects `>= 0x20`, and **clamps anything below 4 up to 4**
+(`sltiu $6,$7,4; movz $17,$7,$6`). The 24 create sites in the app use
+priorities 5, 8, 9, 12, 15, 18, 20, 24 and 26, with 4/8/16 KB stacks; priority
+28 is therefore below every app thread.
+
+### First hardware result
+
+v17 (`W25Q64FV_az_america_s926_USBREAD17.bin`) booted and the own task ran and
+drew from itself:
+
+```
+V:17 S:0010 P:0000 Q:0001 M:0000
+H:00000000 N:00000000 D:00000000
+```
+
+`Q:0001` = the thread entry was entered, and that `S:0010` frame was drawn by
+the thread itself, not by the hook, so **drawing from a foreign task does
+work**, at least once. `S:0010` is the settle-wait stage, and it never
+advanced.
+
+### The `BXBX` scare, and why it was not the image
+
+That flash was followed by a boot that printed
+
+```
+CPUfreq 400000 DRAMSize 1024
+BXBXBXBXBXBX...          (477 pairs, then nothing)
+```
+
+i.e. it died *before* `BootManager V1.8` (which lives at flash `0x2D70` and is
+never touched by our images). Three checks cleared the container:
+
+* the chip was read back once the box was powered off: the dump was **byte
+  identical** to `W25Q64FV_az_america_s926_USBREAD17.bin`
+  (SHA-256 `67269164…7ad49`), so the write itself was perfect;
+* the stage-1 verifier (`check_image`, entry `0x80003838`, parity routine
+  `0x80003760`) was run under Unicorn on the real container and returned `0x1`
+  (accept) for both stock and v17;
+* the *same* image booted normally on the next power-up.
+
+Conclusion: the `BXBX` loop was a socket/contact artefact of moving the chip by
+hand, not a property of the container. The USB-update `E030` story does not
+apply to direct SPI programming.
+
+## 9.60  `0x8075F838` is **not** the system tick (v17's real bug)
+
+v17 spent its settle wait polling a "tick" counter incremented by a hook at
+`0x8075F838`. That address is not a timer. The whole function is:
+
+```
+8075f838  addiu $sp,$sp,-0x18
+8075f83c  sltu  $3,$zero,$5
+8075f840  ext   $6,$4,1,1
+8075f844  and   $2,$6,$3
+8075f848  sw    $ra,0x10($sp)
+8075f84c  bnez  $2,0x8075f880
+8075f850  move  $4,$5
+8075f854  lui   $3,0x80a8
+8075f858  move  $4,$zero
+8075f85c  lw    $5,0x49d8($3)        # decrement a global counter
+8075f860  addiu $2,$5,-1
+8075f864  beqz  $2,0x8075f8a0
+8075f868  nop
+8075f86c  sw    $2,0x49d8($3)
+8075f870  lw    $ra,0x10($sp)
+8075f874  jr    $ra
+8075f878  addiu $sp,$sp,0x18
+```
+
+It decrements the word at `0x80A849D8` and calls `0x8075F7C0` / `0x80760280`
+on the two edge cases. It is a lock/counter helper on a hot path, not a
+periodic timer. Hooking it also added a stack frame and four memory accesses to
+something called from (probably) interrupt-sensitive code.
+
+Consequence: the hook fired (or not), but the tick word never advanced, so
+v17's wait `while (tick < 26000)` always fell through to its
+`0x01C9C380` (30,000,000) iteration guard. At priority 28 that takes far longer
+than the 20 s the box was given, the stage stayed `0x0010`, and the receiver
+looked hung. **v17 never reached a single `fopen`.**
+
+## 9.61  v18: the first FS call wedges the machine, silently
+
+v18 removed the ISR hook and the tick wait, probed on the first pass, paced
+later passes by *paint events* (the only clock we own), and made `H:` the last
+`fopen` return so a blocking open would still be visible. Readout:
+
+```
+V:18 S:<stage> P:<path> Q:<entries> M:<open mask>
+H:<last fopen rv> N:<last fread rv> D:<first data word>
+R:<pass> T:<create tries> C:<paint counter>
+```
+
+Hardware result (2026-12-01):
+
+```
+V:18 S:0011 P:0000 Q:0001 M:0000 H:...
+```
+
+with the GUI frozen at `22:00` and the remote dead. `S:0011` is "starting a
+probe pass" and `P:0000` is the first entry of the path list, `"/"`, so the
+system died at or immediately after `fopen("/", "r")` — before any of the
+`/udska1/...` candidates was tried.
+
+### The UART says it is not a crash
+
+A full capture of the failing boot (`/dev/ttyUSB1`, 115200 8N1) ends at:
+
+```
+>> Load code from SPI...
+>> Check image parity...
+>> Unzip Image Start....
+>>  App Start...
+[cyg_net_init] Init: mbinit(0x00000000)
+...
+GSHARDWARE : 5
+M-ID = S926
+C ID = 180     HW ID = 21     Sub Model ID = 1     R-Type = 37
+Fpanel Type = 8
+data len = 569502
+logo 1 data len = 9685
+logo 2 data len = 9685
+bOK:1 180 180 21 21
+```
+
+No exception dump, no assert, no watchdog line — printing simply stops right
+after app init. So the CPU is not taking a fault we can catch; the system is
+**blocked** (a lock/semaphore that the UI thread also needs, or a scheduler
+corruption), which is why nothing is printed.
+
+### What v18 also proved
+
+v17 froze the box *with no FS call at all*, while v19's bisect (below) is
+designed to separate the three remaining candidates:
+
+1. `0x8046BA38` called from the paint hook corrupts the scheduler;
+2. `0x8064F0A8` (text renderer) called from a foreign thread deadlocks;
+3. the FS call itself is the wedge.
+
+Note that the visible band is written to a framebuffer that the *app* flips, so
+after a freeze the screen shows the last frame the app managed to present —
+readouts taken after a hang can lag the actual failing step by one flip.
+
+## 9.62  Environment facts established in this round
+
+* The OS really is eCos (`[cyg_net_init] Init: mbinit(...)`, `cyg_fileio`,
+  `Cyg_Thread`): everything written earlier about eCos semantics applies.
+* `0x809FFDAC == 1` (engine ready) and `0x80B8A86C != 0` (text struct) remain
+  the correct gates; they gate exactly as before.
+* The app's own USB path prefixes are a **pointer table**, not address xrefs:
+
+  | location | value |
+  |---|---|
+  | `0x80A05824` | `0x8092A0A4` = `"/udska1/files"` |
+  | `0x80A05828` | `0x8092A0B4` = `"/udska1/download"` |
+  | `0x80A05838` | start of a 0x18-stride, 20-entry table (`index < 0x14`) |
+
+  No `lui`/`addiu` pair in the whole image forms `0x8092A0A4` or `0x8092A0B4`,
+  which is why the address-xref scanners report zero hits: these strings are
+  only reachable through the table. The same caveat applies to most of the
+  `/dev/usbmass%ld/%ld/0` family.
+* Paths that the app itself builds for USB files are therefore
+  `/udska1/files/<name>` and `/udska1/download/<name>`; `/udska1/<name>` is
+  plausible but unconfirmed.
+* Priorities are eCos-style (0 = highest). The clamp in `0x8046BA38` (minimum
+  4) reserves 0–3 for system threads.
+
+## 9.63  v19: one image that bisects create / draw / FS
+
+Because two of the three suspects produce the same "GUI freezes at 22:00 with
+no UART output", v19 (`F`-series bisect) answers all three in a single flash by
+making the thread *stop at numbered stages* and letting the **paint hook** draw
+the readout every 4th paint (the pattern proven by `s926_paintonly.s` /
+`s926_drawlives8.s`). If the box dies, the last presented frame names the step.
+
+Readout, band `(6,262)` 420x120:
+
+```
+V:19 S:<hook stage> T:<task stage> C:<paint counter>
+H:<last fopen rv> N:<fread rv> D:<first data word>
+```
+
+The task walks:
+
+| `T:` | meaning |
+|---|---|
+| `0001` | thread entered; waits 150 paints doing nothing |
+| `0002` | about to call `0x8064F0A8` **from the task** |
+| `0003` | text renderer returned |
+| `0004` | still alive after the draw; waits 150 paints |
+| `0005` | about to `fopen("/udska1/files/DOOM.WAD")` |
+| `0006` | about to `fopen("/udska1/DOOM.WAD")` |
+| `0007` | `fread` happened |
+| `0008` | done, parked |
+
+Interpretation: `T:0001` with `C:` rising = creation is safe; `T:0001` frozen =
+creation kills it; `T:0002` frozen = the text renderer from a foreign task
+deadlocks; `T:0005` frozen = the FS call is the wedge; `T:0008` with
+`N:00000040 D:44415749` = the WAD was opened and read (`IWAD` little-endian).
+
+Two changes were made along with it: stack raised from 8 KB to 16 KB, and the
+control opens (`"/"`, `"/udska1/"`) dropped — a directory open is the most
+likely reason v18 wedged on its very first path.
+
+## 9.64  Toolchain landmine: a local `jal` in a linker-less payload is invalid
+
+v19 originally called its own helpers with `jal wait_paints` / `jal do_read`.
+Because the payload is assembled with `llvm-mc` and copied with
+`llvm-objcopy` — **there is no linker to apply relocations** — a `jal` to a
+local label assembles to `jal 0x00000360`, and the encoding jumps to
+`0x80000360` at run time. That would have crashed into low RAM.
+
+Every intra-payload call must therefore be register-based, as v17/v18 already
+did for `draw_status`:
+
+```
+    addiu   $t9, $s0, wait_paints-base
+    jalr    $t9
+    nop
+```
+
+The build's jump check did **not** catch this: it derives both the expected and
+the actual target from the same masked encoding, so a bogus target is
+self-consistent. A real guard was added to `work/v19/build.py`:
+
+```python
+assert want >= 0x80400000, "%s at blob+0x%x targets %08x" % (kind, bloba, want)
+```
+
+`jal`/`j` inside the payload are now only allowed for real app addresses
+(`0x80400000` and above). The payload's own labels are reached with
+`addiu $t9,$s0,label-base` + `jalr $t9`, which also survives any future cave
+move because every offset is computed from `base`.
+
+## 9.65  Artefacts of this round
+
+| file | size | SHA-256 |
+|---|---|---|
+| `AZ_S926_V2.35_usbread17.bin` | 4,988,984 | `ed1721d6…dfcdc4` |
+| `W25Q64FV_az_america_s926_USBREAD17.bin` | 8,388,608 | `67269164…2b17ad49` |
+| `AZ_S926_V2.35_usbread18.bin` | 4,988,984 | `b52add63…3eebca6aed2c` |
+| `W25Q64FV_az_america_s926_USBREAD18.bin` | 8,388,608 | `59a50a03…5091307426` |
+| `AZ_S926_V2.35_bisect19.bin` | 4,988,984 | `d8fffd5a…ae6228135cbfe4` |
+| `W25Q64FV_az_america_s926_BISECT19.bin` | 8,388,608 | `d94e486c…bfbdda961725` |
+
+Build/verify pipeline: `work/v18/build.py`, `work/v19/build.py` (both derive
+from `work/v17/build.py`); sources `s926_usbread17.s`, `s926_usbread18.s`,
+`s926_bisect19.s`. Each build asserts: payload fits `0x80A68000..0x80A693A4`,
+cave is zero in the stock image, parity stored == computed, LZ round-trip
+identical, and every differing word inside a hook or the cave. Since 9.64,
+`work/v19/build.py` also asserts that every jump target is a real app address.
+v19: k=24, payload 1843 B, stream 3,267,068 B
+(356 B under the 3,267,424 limit), parity `0x7111f767`.
+
+## 9.66  Where this leaves the port
+
+The open question is no longer "can we run code" — we can, repeatedly, and we
+can draw arbitrary text from a paint-hook *and* from a task of our own. The
+question is **which context may legally perform file I/O**. v19 answers that
+with one flash:
+
+* if the wedge is the FS call, the VFS/fatfs route from a background task is
+  dead and the next move is the raw block path —
+  `scsi_read_write 0x80450740` with a pinned `scsi_link` (`0x80AE383C` /
+  `0x80AE4740`) — scanning the stick's sectors for the `IWAD` magic
+  (`0x44415749`) instead of resolving a name, then copying the 11,159,840-byte
+  `DOOM.WAD` linearly (a freshly written file is almost certainly contiguous);
+* if the wedge is the text renderer from a foreign task, all status must be
+  drawn by the paint hook and the task must never touch the graphics library;
+* if creation itself is the problem, the task must be created from a deferred
+  context (e.g. a paint that is not nested inside the fill primitive), or the
+  work must run in the paint hook in small slices across paints.
+
+## 9.67  v19 on the box: create, foreign-task draw and fopen are all safe (2026-12-01)
+
+`bisect19.txt` contains two frames grabbed by the user, before and after
+pressing remote buttons several times:
+
+```
+V:19 S:00CC T:0001 C:00000010 H:00000000 N:00000000 D:00000000
+
+V:19 S:00CC T:0008 C:000003C8 H:FFFFFFFF N:00000000 D:00000000
+```
+
+Read field by field:
+
+| field | value | meaning |
+|---|---|---|
+| `S:00CC` | unchanged | `0x8046BA38` **succeeded**; the thread object was stored |
+| `T:0001 -> 0008` | full walk | the task entered, drew, opened, read and parked; **nothing hung** |
+| `C:0x10 -> 0x3C8` | +952 paints | the box stayed alive and kept repainting while buttons were pressed |
+| `H:FFFFFFFF` | `-1` | the last `fopen` **ran and returned**; it did not block |
+| `N:00000000` | 0 | no `fread` happened because no path opened |
+
+So the three-way bisect is resolved, and all three suspects are cleared:
+
+1. calling `0x8046BA38` (thread create) from the paint hook is safe;
+2. calling the text renderer `0x8064F0A8` from a **foreign task** is safe;
+3. calling `fopen` on a normal *file* path from that task is safe — a miss
+   returns `-1` immediately, exactly like a normal libc.
+
+The v18 freeze was therefore almost certainly the **directory open**
+`fopen("/", "r")` (v18's path 0), which v19 dropped. A file open is not the
+wedge. This also retroactively explains why v17 needed no FS call to freeze:
+v17's own bug was the bogus `0x8075F838` tick wait (§9.60), a separate issue.
+
+### What v19 did *not* answer
+
+`H:FFFFFFFF` only says `/udska1/files/DOOM.WAD` and `/udska1/DOOM.WAD` were
+not resolvable **at that moment**. Two mundane explanations remain, and they
+are not distinguishable from a single frame:
+
+* the stick was not inserted when the image was flashed and tested, or
+* the app had not mounted it yet: the UI mounts `/udska1` when the USB menu is
+  entered (`Initializing USB disk....`, `/dev/usbmass%ld/%ld/0`), not at boot.
+
+Nothing in the payload is wrong in either case — the path simply did not exist
+yet.
+
+## 9.68  v20: a retrying path probe that survives plug-in after boot
+
+v20 (`s926_usbprobe20.s`) keeps everything proven by v19 and changes only the
+task's control flow: it **never parks on failure**. Each round it tries eight
+candidate paths and, if none opens, waits 300 paint events and retries. Since
+paint events are caused by remote input, pressing buttons makes it retry
+faster. This means the stick can be plugged in and the USB menu opened
+*after* the box has booted; the next round picks it up.
+
+Readout (band `(6,262)` 420x120):
+
+```
+V:20 S:<hook stage> T:<task stage> C:<paint cnt> R:<attempts>
+H:<last fopen rv> N:<last fread rv> M:<hit mask>
+```
+
+Task stages:
+
+| `T:` | meaning |
+|---|---|
+| `0001` | thread entered, idle 150 paints |
+| `0002` | about to draw from the task |
+| `0003` | text renderer returned |
+| `0004` | idle 150 paints after the draw |
+| `0005` | probing the path table |
+| `0007` | a path opened; `fread` 64 bytes, then `fclose` |
+| `0008` | **FOUND** — parked, readout frozen with the result |
+| `0009` | no path opened this round; wait 300 paints, retry |
+
+Path table (mask bit `i` = `ptab[i]`):
+
+| bit | path |
+|---|---|
+| 0 | `/udska1/DOOM.WAD` |
+| 1 | `/udska1/files/DOOM.WAD` |
+| 2 | `/udska1/download/DOOM.WAD` |
+| 3 | `/udska0/DOOM.WAD` |
+| 4 | `/udskb1/DOOM.WAD` |
+| 5 | `/usb/DOOM.WAD` |
+| 6 | `DOOM.WAD` (current directory) |
+| 7 | `/udska1/DOOM.wad` |
+
+The table stores **offsets** (`p0-base`), not absolute addresses: the payload is
+copied to a runtime address with no linker, so at run time the task adds `$s0`
+(the `base` symbol) to each entry. This is the data-section counterpart of the
+`jalr $t9` rule in §9.64.
+
+Success signature: `T:0008  N:00000040  M:<bit>` and `D` begins
+`0x44415749` ("IWAD" little-endian).
+
+### Build
+
+Derived from `work/v19/build.py` (which already carries the
+`want >= 0x80400000` jump guard). `work/v20/build.py`:
+
+```
+k=18  payload=1977  stream=3267032  margin=+392
+parity stored 0x65d63f14 == computed
+round-trip ok
+app diff words 390, outside hooks/payload 0
+jump targets ok: 8
+```
+
+## 9.69  Artefacts of the v19/v20 round
+
+| file | size | SHA-256 |
+|---|---|---|
+| `AZ_S926_V2.35_bisect19.bin` | 4,988,984 | `d8fffd5a…ae6228135cbfe4` |
+| `W25Q64FV_az_america_s926_BISECT19.bin` | 8,388,608 | `d94e486c…bfbdda961725` |
+| `AZ_S926_V2.35_usbprobe20.bin` | 4,988,984 | `53dad747…18b3d4f` |
+| `W25Q64FV_az_america_s926_USBPROBE20.bin` | 8,388,608 | `3d3cfed8…d58ab5` |
+
+## 9.70  Next decision after v20
+
+* `T:0008` with `N:00000040 D:44415749` -> path confirmed; the next build does
+  the full 11,159,840-byte read into a RAM buffer (start with the app's own
+  whole-file loader `0x806AB510(path,out)`, which mallocs, reads in 0x400-byte
+  chunks and closes) and then the port proper.
+* `T:0009` forever with `H:FFFFFFFF` even with the stick inserted and the USB
+  menu opened -> `/udska1` is not where this firmware mounts the stick, and the
+  raw block path is next: the device nodes are `/dev/usbmass0..3/N/0`
+  (format `0x8091727C`), the eCos devtab entries are at `0x80A8F180..1FC`
+  (name `/dev/usbmass3/` .. `/dev/usbmass0/`, handlers table `0x80A48860`),
+  and the scsi read primitive is `0x80450740` (`scsi_link` globals
+  `0x80AE383C` / `0x80AE4740`). That path reads sectors without any mount.
+* `T:0005` or `T:0009` with a rising `R:` but a frozen `C:` -> the task is
+  spinning while the UI stopped painting; press remote buttons to confirm the
+  box is alive, then shorten the 300-paint wait.
