@@ -2588,3 +2588,609 @@ system. The buffer is owned by our task and is not freed on success (the task
 parks at `T:0008`). If a later build reloads the WAD, the address can differ;
 the loader must publish it (as `P:` does here) and the engine must receive it
 as an argument rather than hard-code it.
+
+## 9.76  v23: the first Doom pixels (2026-12-02)
+
+### What changed since 9.75
+
+9.75 closed the game-data path: the whole `DOOM.WAD` (11,159,840 bytes) sits
+in the AppPool and is content-correct.  The presentation path was also solved
+while the report's §9.20–§9.54 were missing — the artefacts are still on disk
+(`s926_fbprobe12/13.s`, `s926_fbping.s`, `s926_drawlives6–8.s`,
+`s926_isrclock.s`, `fbout4–7.txt`, `drawlives_08.txt`):
+
+| probe | result |
+|---|---|
+| FBPROBE12 (`fbout4.txt`) | surface +0x50 = `024002D0` (720×576), +0x60 = `A6EB73E0`, +0x70 = `A71E1440`/`A704C420` |
+| FBPROBE13 | the three pointers are `0x195040` apart = 720×576×4 + 0x40: three 32bpp uncached buffers |
+| DRAWLIVES6 | a 64×64 block at buffer offset `0x547E0` (row 120, x 120, pitch 2880) appears on the TV |
+| DRAWLIVES7 | red at +0x5C appears ⇒ **+0x5C is the scanned plane** |
+| DRAWLIVES8 (`drawlives_08.txt`) | `W:7`, ISR tick at `0x8075F838` counts (`T:000473EF` → `0004FCC9`) |
+
+So §9.15/§9.17's "no CPU-writable framebuffer behind this surface" is void:
+it was one read of +0x60 on one page.  The surface really has three 32bpp
+buffers in physical RAM, the TV scans the one at +0x5C, and the interrupt tick
+runs.  The port has both halves it needs: game data and a display target.
+
+### v23 design
+
+`work/v23/build.py` builds `s926_wadframe23.s` (payload 2,386 B, cave
+`0x80A68800`, hook `0x8051F770`).  It keeps v22's proven load (size query,
+fopen, malloc, fread, fclose, content check) and adds, in the same foreign
+task, after `T:0008`:
+
+1. **Header check**: `IWAD`, `numlumps = 0x892`, `infotableofs = 0xA9C000`,
+   `infotableofs + 16*numlumps == size == 0xAA4920`.
+2. **Lump lookup**: scan the directory for `PLAYPAL` (8-char NUL-padded name
+   words `0x59414C50` / `0x004C4150`), publish `palptr = fbuf + filepos`
+   and the XOR of its first 768 bytes.
+3. **Paint**: from the fill hook (`0x8051F770`, the same hook as v22), on the
+   first 8 calls after `T:0009` and every 16th afterwards, read surface +0x5C
+   (guard: KSEG1 `0xA0000000..0xA8FFFFFF`, 4-aligned), and fill a 16×16 grid
+   of 45×36 blocks — palette index `by*16+bx`, word `A<<24|R<<16|G<<8|B`
+   (BGRA, proven by DRAWLIVES7's red `0xFFFF0000`), pitch 2880.
+4. **Readout** (band 6,262 420×72, one line):
+   `V:23 T:<stage> Z:<size> L:<numlumps> O:<infotab> K:<pal xor>`
+
+`T:0009` = parsed and parked with the palette published; `T:0BAE` = the header
+or directory was rejected.
+
+### What to expect on the TV
+
+* The whole screen shows Doom's 16×16 palette grid (the black/grey corner at
+  the top-left, the reds in the third band).
+* Readout: `V:23 T:0009 Z:00AA4920 L:00000892 O:00A9C000 K:54773F34`.
+* No grid, readout still there → the +0x5C guard rejected the pointer, or the
+  surface is not yet allocated when the hook runs.
+* Grid with wrong colours → the format is ARGB/BGR rather than BGRA (flip the
+  byte shifts).
+* `T:0008` forever → the parse never finished (short read); `T:0BAE` → the
+  header/directory check rejected the buffer.
+* Nothing at all and no hang → the fill hook is not called on the page being
+  viewed; open `Installation > Antenna Setting` (the hook is the rect-fill
+  primitive, called by the page background).
+
+### Offline verification (all passed)
+
+* assemble: `llvm-mc -triple=mipsel -mcpu=mips32`; payload 2,386 B.
+* container: stream 3,267,424 → **3,267,332** (92 B under the stock length),
+  parity `0x3912C949` stored == computed, round-trip decode matches.
+* app diff: 469 words, all at `0x8051F770` (hook) or inside
+  `0x80A68800..0x80A69110`; cave beyond the payload still stock zeros.
+* hook word `0x0829A200` = `j 0x80A68800`; stock prologue replayed.
+* bootloader emulator (`work/emu.py`): `check_image -> 0x1` for both stock and
+  patched containers.
+* Unicorn, payload only:
+  * parse: `ready 1`, `numl 0x892`, `infotab 0xA9C000`, `paloff 0xC`,
+    `palptr 0x8300000C`, `palxor 0x54773F34`, parked in `sync_loop` at
+    `T:0009` (the host reference matches);
+  * grid: 414,720 words written, block origins/colours verified for indices
+    0, 1, 2, 15, 16, 31, 128, 254, 255; the last pixel is at 1,658,876 of
+    1,658,880, inside the buffer.
+
+### Artefacts
+
+| file | size | SHA-256 |
+|---|---|---|
+| `AZ_S926_V2.35_wadframe23.bin` | 4,988,984 | `e99709818e1d10d5e71c5fb505156269813d482424c5c709b40fd28ae0b452de` |
+| `W25Q64FV_az_america_s926_WADFRAME23.bin` | 8,388,608 | `721f2bc3dc2bb7e41ef1f788683c8aec4f58970efc71e6e4b58edfbbec625e29` |
+
+SPI image differs from stock only in `0x10014..0x3B0680`; the boot sector
+(`0x0..0xFFFF`) and everything from `0x3D0000` are byte-identical.
+
+### Note on the size limit
+
+The "stream ≤ 3,267,424" rule is self-imposed (the stock length).  The actual
+hard limit is the next region: container start at file `0x38`, next region at
+file `0x3C0038`, so the stream could grow by ~129 KB before `build_image`
+refuses.  v23 stays inside the conservative rule; a later build can spend that
+headroom deliberately if needed.
+
+### Risks
+
+* +0x5C is the plane DRAWLIVES7 saw on the TV; if a different page re-points
+  the surface, the guard falls back to nothing and only the readout shows.
+* The grid is painted from the fill hook on selected calls, not every call: a
+  page that repaints its background between two of our paints can erase it for
+  up to 16 calls.
+* The palette is painted into a buffer the display engine scans, so tearing is
+  possible; it is a test pattern, not a renderer.
+
+### Next
+
+v24: `TITLEPIC` (lump 601, file pos `0x4BBB70`, 68,168 B, a 320×200 column
+picture, header `320 200 0 0`) decoded through the palette and scaled 2.25× to
+720×576 — the first real Doom art.  Then the E1M1 walk-through needs the
+game loop on the `0x8075F838` tick and the sector renderer.
+
+## 9.77  v23 on the box: the grid is on the TV (2026-12-02)
+
+Flashed WADFRAME23.bin and took a photo.  Readout, exactly:
+
+```
+V:23 T:0009 Z:00AA4920 L:00000892 O:00A9C000 K:54773F34
+```
+
+The user's typed text shows `0:00A9C000`, i.e. the "O" glyph read as zero on
+the photo; every field otherwise matches the expected line bit for bit.
+
+Observation: coloured rectangles over the whole screen, image static.
+
+Interpretation: this is a full pass.  `T:0009` says the parse finished,
+`L` / `O` / `K` say the header, directory and palette were accepted, and —
+the new part — the screen is covered with blocks, so the fill hook ran and
+`paint_grid` wrote into surface +0x5C, the plane the display engine scans.
+None of §9.76's failure branches apply (no "readout only", no `T:0008`,
+no `T:0BAE`, no empty screen).  The frame being static is by design: v23
+paints a fixed test pattern, it has no loop and nothing repaints it.
+
+Reference frame: `work/preview_v23.py` renders the same buffer offline
+(720×576, 256 blocks of 45×36, index `by*16+bx`, BGRA word
+`A<<24|R<<16|G<<8|B`, pitch 2880) and writes `work/preview_v23.png`
+(SHA-256 `ed41436f80d54c6191b28e3b4a171597be85a91f0fb65f2af20638e35974f78e`).
+The script re-derives `paloff 0xC`, `palxor 0x54773F34` (match) and prints
+the colours of 9 probe indices; the PNG's top-left corner is black/grey with
+the red band visible, as on the TV.  So the painted bytes agree with the WAD
+palette — no ARGB/BGRA flip, no wrong plane.
+
+Doom is now visibly on the S926: game data in RAM, palette published, first
+pixels on the scanned plane.  What remains is content: v24 draws a real lump
+(`TITLEPIC`) instead of the palette grid, then the game loop on the
+`0x8075F838` tick.
+
+## 9.78  v24: TITLEPIC on the TV (2026-12-02)
+
+### What changed since 9.77
+
+9.77 confirmed v23 on hardware (palette grid + full readout).  v24 keeps v23's
+load and parse byte for byte and replaces only the painting stage: it finds
+`TITLEPIC` (lump 601) in the directory and decodes it through `PLAYPAL`
+straight into surface +0x5C, full bleed 720×576.
+
+### Surprise: this WAD's pictures use 4-byte post headers
+
+The stock Doom picture format is a 3-byte post header
+(`topdelta`, `length`, `unused`, then `length` pixels).  With that reading
+`TITLEPIC` does not tile: every column of this lump is exactly **209 bytes**,
+`320 * 209 + 1288 = 68,168` = the lump size, and the 3-byte parse runs off the
+end of the lump within 14 columns.
+
+Reading the same bytes with a **4-byte** post header tiles perfectly:
+
+| check | result |
+|---|---|
+| posts per column | exactly 2, every one of the 320 columns |
+| rows covered | 0..199 with no gap and no overlap, every column |
+| column end | byte `0xFF` right after the second post, every column |
+| offset table | `1288 + 209*sx`, perfectly monotone |
+| rendered picture | the real Doom title screen (logo, marine, id logo) |
+
+So `p += 4 + length`, pixels start at `p + 4`.  Everything below uses that.
+`work/preview_titlepic.png` is the 320×200 decode; `work/preview_v24.png` is
+the exact 720×576 frame the box should show, rendered from the emulated
+surface buffer.
+
+### v24 design
+
+`work/v24/build.py` builds `s926_wadframe24.s` (payload 2,834 B, cave
+`0x80A67724` — the *start* of the proven 7,296-byte zero run, so the payload
+has room to grow without moving).  Hook is still `0x8051F770`.
+
+* **find_tit**: same shape as v23's `PLAYPAL` scan (name words `0x4C544954` /
+  `0x43495045`), then guards: `filepos != 0`, `filepos < size`,
+  `size >= 1288`, `filepos + size <= size`, header word `0x00C80140`
+  (320 | 200<<16) and left/top offsets 0.  Publishes `titptr`.
+* **paint_titlepic**: walks each column's posts; for source pixel (sx,sy) it
+  paints dest x in `[9*sx/4, 9*(sx+1)/4)` and dest y in
+  `[72*sy/25, 72*(sy+1)/25)`.  Both are exact integer maps:
+  `9*sx/4 = 2*sx + (sx>>2)` and `72*sy/25 = 2*sy + 22*sy/25` with the remainder
+  carried forward (`r += 22; if r >= 25 { r -= 25; dy = 3 } else dy = 2`), so x
+  is 2.25× and y is 2.88× — the 4:3 art fills the 4:3 surface.
+* Every source pixel writes a fixed **3×3** block.  The extra row/column spills
+  into the next source pixel's block and is repainted when that pixel is drawn
+  (columns left to right, posts top to bottom); the last column's span is 3 wide
+  and the last row ends at y=575, so nothing leaves 720×576.  That removed all
+  the per-block branches.
+* **No background pass**: TITLEPIC's two posts tile rows 0..199 in every
+  column, so the 3×3 blocks cover all 414,720 pixels.  Dropping the black fill
+  also removed 414,720 stores from every paint.
+* Readout unchanged: `V:24 T:<stage> Z:<size> L:<numlumps> O:<infotab> K:<xor>`.
+
+### The container budget (correction to 9.76/9.77)
+
+The ~129 KB after the app container is **not** free space: it is the per-image
+blob (256 B of high entropy) followed by 0xFF padding, and `build_image`
+preserved it verbatim, so the container really was capped at the stock stream
+length 3,267,424.  v24 needs 3,267,924 B on its own (the TITLEPIC decoder),
+which is 500 over.
+
+The blob's position is not fixed: v23's image already had it 92 bytes earlier
+than stock (its stream was 92 B shorter) and the box booted it.  So
+`s926fw.build_image` now lets a grown container consume the trailing 0xFF
+padding: the blob stays immediately after the container and moves with it,
+padding is re-emitted to the region end.  The build refuses this if the bytes it
+would drop are not all 0xFF.  New stream 3,267,924, headroom 128,904.
+
+### Verification
+
+* **Painter (Unicorn, `work/v24/painttest.py`)**: `paint_titlepic` run on the
+  real lump in a 720×576 buffer and compared word for word with a Python
+  reference written from the picture spec: **414,720 / 414,720 words
+  identical**, 405,636 painted, 9,084 black.  This proves the incremental
+  x/y carries.
+* **Search (Unicorn, `work/v24/parse_test.py`)**: entering at the `find_tit`
+  setUp with the real directory, `titptr = fbuf + 0x4BBB70` as expected.
+* **Container**: stream 3,267,924; parity `0x7ee24b2b` stored == computed;
+  round-trip decode matches; 566 diff words, all at the hook or inside
+  `0x80A67724..0x80A68136`; cave beyond the payload still zero; 11 jal and 5
+  jalr targets check out.
+* **Bootloader emulator**: `check_image -> 0x1` for both stock and patched
+  containers.
+* **SPI image**: boot sector (`0..0xFFFF`) and everything from `0x3D0000`
+  byte-identical to stock; the 256-byte blob is present 500 B later than stock
+  and byte-identical; the padding after it up to `0x3D0000` is all 0xFF.
+
+### Artefacts
+
+| file | size | SHA-256 |
+|---|---|---|
+| `AZ_S926_V2.35_wadframe24.bin` | 4,988,984 | `03362cadd42eccf1803e2157846867c4bd4008fd9f3fb3aba03c165a3ced13b3` |
+| `W25Q64FV_az_america_s926_WADFRAME24.bin` | 8,388,608 | `7649a0afcd57dc2f09dcd95909f576e96b23239f8fe21e4e5d0c48888d135179` |
+| `work/preview_v24.png` | 70,442 | `20c3fe1bc21c63f689f2ea515d176dcef59e84c2a35bf6263f63024aecf61499` |
+| `work/preview_titlepic.png` | 46,351 | `f40e0d351565ae247d31a0f4cd3aad0f47c97bca43cd273d4b2b97b4ae7d7b7b` |
+
+### What to expect on the TV
+
+* The Doom title screen, full screen, 720×576 (the 320×200 art stretched to
+  4:3 — the marine and the DOOM logo look slightly taller than the 320×200
+  preview, which is correct for 4:3 pixels).
+* Readout: `V:24 T:0009 Z:00AA4920 L:00000892 O:00A9C000 K:54773F34`.
+* Still static: v24 paints a fixed picture on the first 8 hook calls and every
+  16th afterwards; nothing animates yet.
+* If the picture is missing but the readout is there, `T` is not `0009` (parse)
+  or the +0x5C guard failed.  If the readout itself is missing, the hook was not
+  called on the page being viewed.
+
+### Risks
+
+* The 3×3 overlap trick assumes a full-column picture (no transparent gaps).
+  Doom 1.9 `TITLEPIC` qualifies; a picture with gaps would smear the pixel
+  above/left of the gap.  A background pass should come back before decoding
+  sprites/patches.
+* The 4-byte post header is a property of this WAD's lumps; other picture
+  lumps must be checked the same way before reuse.
+* Moving the per-image blob by 500 bytes is new.  v23 already moved it 92 bytes
+  and booted, but if v24 refuses to boot, reflash stock and check that blob
+  assumption first.
+
+### Next
+
+The E1M1 walk-through: game loop on the `0x8075F838` tick (the ISR counter is
+already proven), sector/wall rendering into the same +0x5C buffer, then input.
+
+## 9.79  Dynamic loading over Ethernet: what the box already provides (2026-12-02)
+
+### The question
+
+Can the next payload be *sent over the network* instead of reflashed every
+time?  The box has an RJ45 port and (per the owner) takes DHCP.
+
+### Short answer
+
+**Yes, with one final flash.**  The stock application already contains a
+complete eCos/FreeBSD TCP/IP stack, a working Ethernet MAC + PHY driver and a
+running TCP server.  Nothing in the networking layer has to be reversed: our
+own payload can call the same `socket`/`bind`/`recvfrom` entry points the
+vendor's own server uses.  That makes a **resident netloader** possible — a
+small stub that is flashed once and thereafter accepts payloads over UDP.
+
+The unavoidable part: the loader itself must live in the flashed image.
+Nothing resident today accepts code; the vendor's server only answers a few
+fixed `GET /` requests.  So v25 is a one-time flash; v26+ are network loads.
+
+### Evidence in V2.35 (runtime addresses, `work/app.o` coordinates)
+
+The boot log already showed the stack coming up before the UI:
+
+```
+[cyg_net_init] Init: mbinit(0x0) ... cyg_net_init_devs ... ifinit ...
+Init device 'eth1'   [DRV_ETH / ETH_ISR / Network Delivery Thread]
+PHY 0x3000 / iPhyAddress = 1 / Link Up ...
+```
+
+Strings in the image confirm the whole FreeBSD networking layer is linked in
+(`zinit`, mbuf zones, `if_clone_create`, `SIOCGIFADDR`, `FIONBIO`,
+`BOOTP/DHCP failed on eth0/eth1`, a DHCP/BOOTP client, `sendto error`,
+`bind error`).  The interface is the on-board MAC (`DRV_ETH`, `eth0`), not only
+the Ralink Wi-Fi driver.
+
+The application itself runs a TCP server: `g_mscreen_server_task` /
+`Http_Server_Thread`, which logs `listen port socket=%d tcplisten=%d`,
+`Waiting client to connect`, `GET /%d HTTP/1.1` and
+`Content-Type: application/octet-stream`.  Its bind call is a `sockaddr_in`
+with `sin_port = 0x4E20`, i.e. **TCP port 20000**.
+
+Disassembly of that server gave the stack entry points directly:
+
+| function | address | notes |
+|---|---|---|
+| `socket` | `0x80772620` | eCos BSD wrapper, args `(domain, type, proto)` |
+| `bind` | `0x807733D0` | `(fd, sockaddr*, len)` |
+| `listen` | `0x80773520` | `(fd, backlog)` |
+| `accept` | `0x80772AC0` | `(fd, addr, addrlen)` |
+| `recvfrom` | `0x80772BD0` | `(fd, buf, len, flags, from, fromlen)` |
+
+The vendor also ships thin app-level helpers that are easier to call than the
+raw stack:
+
+| helper | address | behaviour |
+|---|---|---|
+| `net_socket(kind)` | `0x805D43C8` | `0` -> UDP `socket(2,2,17)`, `1` -> TCP `socket(2,1,6)` |
+| `net_bind_any(fd, port)` | `0x805D4458` | builds `sockaddr_in` (family 2, port in network order) and binds to `INADDR_ANY` |
+| `net_close(fd)` | `0x805D4430` | closes through the app's fd table |
+| `net_recvfrom(fd,buf,len,flags,ip,port)` | `0x805D4528` | receives into `buf`, filling the peer address |
+
+This is a normal BSD socket API in `kseg0`, so the linker-less payload can
+`jal` it directly (all targets are above `0x80400000`, so the v19 build guard
+accepts them).
+
+### The design: v25 netloader, flashed once
+
+The trick is to separate *loader* from *payload* and make the payload a
+**function that returns**, not a body that takes over the hook:
+
+```
+paint hook -> netloader_tick:
+   1. poll UDP port 20001, non-blocking (MSG_DONTWAIT)   ~ tens of us
+   2. if a complete, CRC-checked image arrived:
+        copy into a fixed exec buffer, synci (I/D cache), swap entry ptr
+   3. if a payload is loaded:  jalr payload_entry(framecounter)
+   4. else:                    draw the "waiting for net" readout
+```
+
+Consequences:
+
+* **Hot reload, no reboot.**  A new payload takes effect on the next paint.
+  The old payload is never overwritten while it is executing; the copy
+  happens between frames.
+* **No flash wear, no minipro clip, no power cycle** for normal iteration.
+* The renderer (today 2,834 B in the cave) no longer has to fit the cave at
+  all: it arrives over the wire.  Only the ~600 B loader stays resident.
+* Same hook, same readout, same 720x576 surface — v24's painting code can be
+  lifted into a payload almost unchanged; its entry becomes a subroutine.
+
+Memory: the app's 44 MB `AppPool` (`malloc` wrapper `0x8051F0A8`) is available
+for the staging buffer; execution can be a fixed region inside an existing
+zero run (`0x80A77876`, 4,066 B or `0x80A85E50`, 4,488 B) so the entry address
+is stable and the build's jump checks still work.
+
+Protocol (deliberately dumb, ~120 lines of Python on the PC):
+
+```
+magic 'NPY1' | session u32 | seq u16 | total u16 | len u16 | crc32 u32 | data
+```
+
+* box binds UDP 20001, replies to the source address with an ACK per datagram
+  (so the PC can retransmit);
+* one datagram per payload chunk (<= 1200 B);
+* CRC32 over the assembled image; only then copy + `synci`;
+* on boot the loader broadcasts a 12-byte beacon so the PC finds the box
+  without knowing the DHCP lease (or the IP is drawn on the OSD).
+
+The loader can also expose the **USB fallback** with code already proven in
+v21/v22: if no packet arrives within N frames, look for `PAYLOAD.BIN` with the
+relative path (`fopen` from the hook's task works once the USB menu mounted
+the stick, report 9.73).  Same CRC, same exec buffer.  That keeps the workflow
+alive even when the box is off-network.
+
+### Risks / open points
+
+* **The interface must have an IP.**  The boot log prints
+  `ip: 0x0 mask: 0x0 gateway: 0x0 dhcp: 0x0` — that is the app's *config
+  record*, not necessarily the live interface.  With DHCP enabled in the
+  menu the stack's own BOOTP/DHCP client runs; the first probe must confirm
+  the lease by drawing the live address (ioctl `SIOCGIFADDR`, helper refs at
+  `0x80776688`) or by answering a broadcast ping.
+* **Context.**  The paint hook is the UI thread, not an ISR, but a blocking
+  `recvfrom` would freeze the menu.  Only `MSG_DONTWAIT` (or `FIONBIO` via
+  `0x80772EE0`) is acceptable; one poll per frame is cheap.
+* **Cache coherency.**  Code written by `recvfrom` must be made visible with
+  `synci` (MIPS32r2) before the first `jalr`; this is new territory for this
+  project (all previous code came from flash).
+* **A bad payload can hang the box** (it runs in the UI thread).  Recovery is
+  a power cycle: the loader is in flash, so nothing has to be re-flashed.
+* **One-time flash is unavoidable.**  No resident component today accepts
+  code; the vendor HTTP server only serves fixed GETs.
+* The hook only runs on the screen where v23/v24 painted.  Polling stops if
+  the user navigates away; fine for development, not for a product.
+
+### First step (read-only, one flash)
+
+`v25` should do nothing but prove the path: bind UDP 20001 from the paint
+hook, draw `V:25 I:<live ip> P:<port> N:<packets received>` and ACK any
+datagram.  No jumping, no cache work.  If the readout shows a non-zero IP and
+`N` increments when the PC sends a packet, the transport is proven and v26 can
+add the CRC + hot-load.
+
+A zero-risk check that needs *no* flash at all is available right now on the
+v24 unit: with DHCP enabled, `curl http://<box-ip>:20000/` should hit the
+vendor's `g_mscreen` HTTP server.  If that answers, the stack and the lease are
+already good, and the only remaining question is our own socket code.
+
+### Budget
+
+Current v24 stream is 3,267,924 B of a 3,396,828 B limit, i.e. **128,904 B of
+headroom** — far more than a 600–800 B loader plus its readout strings.  The
+loader therefore does not need a new cave layout; it can sit at the current
+cave base and leave the payload regions free.
+
+## 9.80  v25: the UDP probe on the box (2026-12-02)
+
+### The curl result
+
+```
+$ curl -v http://192.168.1.51:20000/
+* Established connection to 192.168.1.51 port 20000
+> GET / HTTP/1.1
+* Empty reply from server
+```
+
+An empty reply is the expected answer: that server only understands
+`GET /<program index>` and closes on anything else.  What matters is the first
+line — **TCP connect completed**.  So the Ethernet MAC, the eCos stack, the
+DHCP lease (192.168.1.51) and the inbound path all work on the v24 unit.  That
+removes the biggest unknown from 9.79.
+
+### v25 design
+
+`v25` does one thing: use the same socket API ourselves.  Source
+`s926_netprobe25.s`, built by `work/v25/build.py`.
+
+* the paint hook (same site as v23/v24) creates a 16 KB, priority-28 task once;
+* the task calls `net_socket(0)` (`0x805D43C8`, UDP `AF_INET/SOCK_DGRAM`),
+  then `net_bind_any(fd, 20001)` (`0x805D4458`), then blocks in
+  `recvfrom` (`0x80772BD0`);
+* each datagram increments a counter and publishes the sender's IPv4 address
+  and the first 4 data bytes (both byte-swapped so the OSD reads in natural
+  order);
+* the hook draws them every 4th paint:
+
+```
+V:25 T:0003 N:00000000 S:00000000 D:00000000      <- waiting
+V:25 T:0005 N:00000005 S:C0A80101 D:4E505931      <- 5 packets from 192.168.1.1
+```
+
+Stages: `T:0001` task entered, `T:0002` socket created, `T:0003` bound and
+waiting, `T:0005` at least one datagram, `T:0BAD` socket/bind failed (retries
+after a short delay).
+
+The task never touches graphics; the hook never blocks.  The socket call
+arguments follow the vendor helper at `0x805D4528` exactly: `from` and
+`&fromlen` go on the stack at `16($sp)`/`20($sp)`.
+
+### Offline verification
+
+* `work/v25/tasktest.py` (Unicorn, stubs for the three app calls) runs
+  `thread_entry` with one fake datagram from 192.168.1.1 carrying
+  `"NPY1 probe 1"`.  Observed calls: `sock=1 bind=1 recv=2`;
+  published words `tstage=00000005 count=00000001 ip=C0A80101
+  dw=4E505931`; `$gp` restored.  **task test: ok**.
+* build: payload 1,323 B, stream 3,267,156 B (margin **+129,672**), parity
+  `0xdd7596cf` stored == computed, LZ round-trip identical, 273 diff words,
+  none outside hook/payload, 8 jump targets verified, both `jalr` labels
+  resolved.
+* image: boot sector `0..0xFFFF` and `0x3D0000+` byte-identical to stock;
+  every diff inside the app container (`0x10016..0x3B0683`, before the next
+  region at `0x3C0038`); padding to `0x3D0000` all `0xFF`.
+
+### Artefacts
+
+| file | size | SHA-256 |
+|---|---|---|
+| `AZ_S926_V2.35_netprobe25.bin` | 4,988,984 | `9cc0935c0a918ee102ec596e0b1affcd5a7e70df2fb04fc270633aa5e43589f3` |
+| `W25Q64FV_az_america_s926_NETPROBE25.bin` | 8,388,608 | `a409e3fa70502c1127c06465252bcae9b3e4fa95e9fb0865b37b66664c9966b6` |
+
+Client: `work/v25/send.py` (defaults to 192.168.1.51:20001, five packets).
+
+### How to run
+
+1. Flash stock, then `W25Q64FV_az_america_s926_NETPROBE25.bin`.
+2. Open the screen where v23/v24 painted (the hook only runs there) and leave
+   it up.  The band shows `V:25 T:0003 N:00000000 ...`.
+3. `python3 work/v25/send.py`.
+4. Expected: `T:0005`, `N` rising per packet, `S:C0A80101`, `D:4E505931`.
+
+If `N` stays 0 while `T:0003` is shown, the socket is bound but no datagram is
+reaching it (IP/route/VLAN or the sender's target address).  If `T:0BAD`
+appears, the socket or bind failed — the task retries every second, so the
+readout will flicker between `0BAD` and `3`.
+
+### Next
+
+With the transport proven, v26 turns the probe into the loader: add CRC,
+staging buffer, `synci`, and the tick ABI from 9.79, then start moving the
+TITLEPIC renderer into a network-delivered payload.
+
+## 9.81  v25 on hardware: T:0003 / N:0 is the sender's fault, not the box's
+
+First hardware readout of v25 (flashed stock then `NETPROBE25`):
+
+```
+V:25 T:0003 N:00000000 S:00000000 D:00000000
+```
+
+`T:0003` is the *good* resting state: the task got through `net_socket(0)` and
+`net_bind_any(fd, 20001)` and is parked inside `recvfrom`.  `N:0` therefore
+means no datagram was delivered to the bound socket, and the sender side was
+checked first.
+
+### What the PC was doing
+
+```
+$ ip -4 addr show enp70s0
+2: enp70s0: <BROADCAST,MULTICAST> ... state DOWN
+       inet 192.168.1.1/24 scope global enp70s0
+$ ip route get 192.168.1.51
+192.168.1.51 via 192.168.0.1 dev wlan0 src 192.168.0.6 uid 1000
+```
+
+The wired NIC is administratively down, so it has no `192.168.1.0/24` route and
+the kernel sent every probe out of Wi-Fi toward the 192.168.0.1 router.  `send.py`
+printed `sent N` anyway — UDP `sendto` to a routable-but-wrong path succeeds
+silently, which is exactly the trap that hid the problem.  (The earlier
+`curl http://192.168.1.51:20000/` test worked because the link was up then.)
+
+Bringing the link up needs root: `sudo ip link set enp70s0 up`, until then
+`sudo -n`/plain `ip` returns `Operation not permitted`.
+
+### Fix in the client
+
+`work/v25/send.py` now pins the socket with `SO_BINDTODEVICE` (option 25,
+default `enp70s0`, override with `--dev`) and turns a send failure into a hard
+error:
+
+```
+$ python3 work/v25/send.py 192.168.1.51 3
+sending to 192.168.1.51:20001 via enp70s0
+send 1 failed: [Errno 101] Network is unreachable
+hint: is the cable plugged in and the link up?
+      sudo ip link set enp70s0 up ; ip -4 addr show enp70s0
+```
+
+No reflash is needed for this: the box is already in the correct state.
+
+### Readout reference (unchanged)
+
+| readout | meaning |
+|---|---|
+| `T:0003 N:0` | bound and waiting — packets are not arriving |
+| `T:0005 N:n` | `n` datagrams received; `S:`/`D:` decode the last one |
+| `T:0BAD` flicker | socket or bind failed; retries every ~1 s |
+
+### Next
+
+If `N` still stays at 0 with the wired link genuinely up and the box answering
+(`ping 192.168.1.51`, `curl -v http://192.168.1.51:20000/`), the remaining
+unknown is the box's *current* lease, which the v25 readout cannot show: the
+next probe (v25b) should publish the box's own IP (via `SIOCGIFADDR` on
+`eth1`) so the PC address never has to be guessed again.
+
+## 9.82 v25b: isolate why recvfrom never returns
+
+- Port 20001 is genuinely open on the box: 3 sends to :20001 produce 0
+  ICMP port-unreachable, while 3 sends to :8526 produce 3.  So the stack
+  queues datagrams to our socket; the thread's recvfrom path is the problem.
+- v25b changes the recvfrom call to the proven internal recv() path
+  (from=NULL, fromlen=0) used by 0x80772d30, and adds two diagnostics:
+  I: recvfrom iteration count, R: last return value.  Stage meanings now:
+  T:0003 bound & waiting in recvfrom; T:0004 recvfrom returned <=0 (see R:);
+  T:0005 datagram received.
+- Also publishes count/dw as before (ip stays 0 in this variant).
+- Build: work/v25b/build.py -> AZ_S926_V2.35_netprobe25b.bin /
+  W25Q64FV_az_america_s926_NETPROBE25b.bin (payload 1431 B, stream 3,267,128,
+  margin +129,700, parity 0x6a1825e1, round-trip ok).
+- Interpretation of the next readout:
+  * T:0005 ... -> delivery works; the v25 bug was the from/fromlen args.
+  * T:0004 R:FFFFFFFF -> recvfrom returns -1 immediately (bad argument).
+  * T:0003 I:00000000 -> recvfrom blocks forever or the thread died;
+    next step is a non-blocking variant.

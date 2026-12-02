@@ -278,12 +278,19 @@ def build_image(img: Image, app: bytes, zip2006: str, wine: str) -> bytes:
     parity = block_checksum(bytes(hdr), bytes(body))
     payload = bytes(body) + struct.pack("<I", parity)
 
-    # preserve the per-image blob and its 0xff fill verbatim
+    # Preserve the per-image blob and its 0xff fill verbatim.  The blob sits
+    # directly after the container, followed by 0xff padding up to the next
+    # region; a grown container may consume that padding (the blob moves with
+    # the container, which v23 proved harmless: it booted with the blob 92 bytes
+    # earlier than stock).
     filler = bytes(img.data[img.payload_end:img.next_region_off])
     new = bytearray(img.data[0:FILE_BASE] + hdr + payload + filler)
     if len(new) > img.next_region_off:
-        raise SystemExit(f"error: app container grew to 0x{len(new):x}, "
-                         f"which overruns the next region at 0x{img.next_region_off:x}")
+        excess = len(new) - img.next_region_off
+        if excess > len(filler) or set(filler[-excess:]) != {0xFF}:
+            raise SystemExit(f"error: app container grew to 0x{len(new):x}, "
+                             f"which overruns the next region at 0x{img.next_region_off:x}")
+        del new[-excess:]
     new += b"\xff" * (img.next_region_off - len(new))
     new += img.tail
 
