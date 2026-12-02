@@ -552,6 +552,11 @@ p6:
     .asciiz "DOOM.WAD"
 p7:
     .asciiz "/udska1/DOOM.wad"
+
+# The path table MUST be word aligned: it is read with lw, and an unaligned
+# word load is an Address Error exception on MIPS32 (this is what killed the
+# first v20 build - ptab had landed at payload+0x719).
+    .align 2
 ptab:
     .word   p0-base, p1-base, p2-base, p3-base
     .word   p4-base, p5-base, p6-base, p7-base
