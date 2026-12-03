@@ -2928,7 +2928,23 @@ raw stack:
 | `net_socket(kind)` | `0x805D43C8` | `0` -> UDP `socket(2,2,17)`, `1` -> TCP `socket(2,1,6)` |
 | `net_bind_any(fd, port)` | `0x805D4458` | builds `sockaddr_in` (family 2, port in network order) and binds to `INADDR_ANY` |
 | `net_close(fd)` | `0x805D4430` | closes through the app's fd table |
-| `net_recvfrom(fd,buf,len,flags,ip,port)` | `0x805D4528` | receives into `buf`, filling the peer address |
+| `net_sendto(fd,buf,len,flags,ip,port)` | `0x805D4528` | sends `buf`; builds `sockaddr_in` from host-order `ip`/`port` |
+
+**Correction (verified against the vendor call sites at `0x806A0350` and
+`0x80738010`):** the two raw entry points are the other way round from an
+earlier revision of this report. `0x805D4528` is the *send* helper (it builds
+a destination `sockaddr_in`, then calls `0x80772BD0`). The raw pair is:
+
+| raw call | address | 6th argument |
+|---|---|---|
+| `sendto(fd,buf,len,flags,to,tolen)` | `0x80772BD0` | `tolen` by **value** |
+| `recvfrom(fd,buf,len,flags,from,&fromlen)` | `0x80772D50` | pointer; the callee dereferences it |
+
+`0x80772D50` loads `*fromlen` (`lw $5,0($18)` in its datagram path), while
+`0x80772BD0` stores the 6th argument straight into its `msghdr.msg_namelen`.
+Calling `0x80772BD0` with a receive buffer therefore sends the buffer (usually
+to a zero/garbage address) and returns `-1`; this is why v25/v26/v27 never saw
+a datagram.
 
 This is a normal BSD socket API in `kseg0`, so the linker-less payload can
 `jal` it directly (all targets are above `0x80400000`, so the v19 build guard
@@ -3065,8 +3081,15 @@ waiting, `T:0005` at least one datagram, `T:0BAD` socket/bind failed (retries
 after a short delay).
 
 The task never touches graphics; the hook never blocks.  The socket call
-arguments follow the vendor helper at `0x805D4528` exactly: `from` and
-`&fromlen` go on the stack at `16($sp)`/`20($sp)`.
+arguments follow the raw BSD entries exactly: `recvfrom` is `0x80772D50` with
+`from` at `16($sp)` and `&fromlen` at `20($sp)` (the callee dereferences that
+slot), while `sendto` is `0x80772BD0` with the destination pointer at
+`16($sp)` and the length by value at `20($sp)`.  The vendor send helper
+`0x805D4528` wraps the latter and takes host-order `ip`/`port` values.
+
+**Note:** the v25 readout quoted below was produced before this ABI was
+disentangled and cannot be reproduced with the code as described; treat the
+v27 telemetry as the first trustworthy receive evidence.
 
 ### Offline verification
 
@@ -3194,3 +3217,78 @@ next probe (v25b) should publish the box's own IP (via `SIOCGIFADDR` on
   * T:0004 R:FFFFFFFF -> recvfrom returns -1 immediately (bad argument).
   * T:0003 I:00000000 -> recvfrom blocks forever or the thread died;
     next step is a non-blocking variant.
+
+## 9.83 v27: receive actually works (ABI disentangled, 2026-12-02)
+
+The v25/v26/v27 failure was an argument-order error, not a firmware limit.
+The two raw BSD entries are:
+
+| call | address | 6th argument |
+|---|---|---|
+| `sendto(fd,buf,len,flags,to,tolen)` | `0x80772BD0` | length by **value** |
+| `recvfrom(fd,buf,len,flags,from,&fromlen)` | `0x80772D50` | **pointer**, callee does `lw $5,0(ptr)` |
+
+`0x805D4528(fd,buf,len,flags,ip,port)` is the vendor *send* helper: it builds
+a `sockaddr_in` from host-order IP/port after a writability `select`, then
+calls `0x80772BD0`.  Earlier notes had recv and send swapped, so v25-v27 were
+sending a 32-byte stack buffer to a zero address and never reading a datagram.
+
+Fixed v27 receives on `0x80772D50` with a real `socklen_t` (`sa_len = 32`
+before every call) and reports telemetry through `0x805D4528` to
+`192.168.1.1:20002`.  Hardware evidence after flashing:
+
+```
+TLM ver=27 stage=5(datagram) count=0 rv=0x00000018 err=0x0
+    raw0=b'NPY1' raw1=b'\x00\x00\x00\x00' niter=1 chunk=8
+```
+
+`rv=0x18` is the 24-byte control datagram, `raw0='NPY1'` is the magic read
+from the receive buffer: the box really read what the host sent.  A 24-byte
+probe then advanced `rcvd` 0/3 -> 1/3 -> 2/3 before completion, so chunk
+delivery and session tracking work.
+
+## 9.84 The completion hang: 16-bit mask on a 32-bit heap address
+
+After the third chunk the whole box froze.  The completion path ran CRC32 and
+then a cache flush; the flush aligned its start with
+
+```
+andi    $t1, $a0, 0xffe0
+```
+
+`andi` takes a 16-bit immediate, so for a heap buffer at `0x80C00000` the
+result was `0x00000000`.  `cache`/`synci` on that unmapped user address raised
+an exception in kernel mode and the CPU stuck in the exception path, which is
+why even the network stack and `ping` died.  It was not an unsupported
+`SYNCI`: the instruction was fine, the address was 0.
+
+The fix uses the full 32-bit mask and walks lines with portable MIPS32r1
+cache ops:
+
+```
+lui     $t1, 0xffff
+ori     $t1, $t1, 0xffe0
+and     $t1, $a0, $t1
+...
+cache   0x15, 0($t1)        # D: writeback + invalidate
+cache   0x10, 0($t1)        # I: invalidate
+addiu   $t1, $t1, 32
+...
+sync
+```
+
+The D writeback is required: the stores landed in the write-back D-cache, and
+without it the instruction fetch could read stale RAM.
+
+Completion now also emits stage markers 7 (verifying CRC), 8 (flushing) and 9
+(flushed) before stage 6 (loaded), so another hang can be localised from
+telemetry alone.
+
+### Offline proof before reflashing
+
+`work/v27/tasktest.py` loads one session and checks reassembly, CRC, stage 6
+and the telemetry frame.  `work/v27/hooktest.py` goes further: it feeds the
+real `probe.bin` in 8-byte chunks, then enters the paint hook's `call_payload`
+with `s0=base`, `s5=0x2A` and checks that the payload ran, wrote
+`probe=0xA500002A`, returned, cleared `state`, and reached the hook tail jump
+`0x8051F780`.  Both pass without `-O` (assertions enabled).
