@@ -145,6 +145,15 @@ call_payload:
     lw      $t1, 0($t4)
     beqz    $t1, gated_draw
     nop
+    # liveness marker: 0xDD in the top byte means "the hook reached the
+    # call".  The payload overwrites it with 0xA5 when it really runs, so a
+    # telemetry read distinguishes "hook never called" (0 or the jump
+    # address written at load time) from "payload did not execute" (0xDD).
+    andi    $t0, $s5, 0xffff
+    lui     $t3, 0xdd00
+    or      $t0, $t0, $t3
+    addiu   $t4, $s0, probe-base
+    sw      $t0, 0($t4)
     move    $a0, $s5
     jalr    $t1
     nop
@@ -614,11 +623,49 @@ copy_done:
     jalr    $t9
     nop
 
-    # ---- flush D/I caches over the staging buffer ----
-    # SYNCI is not usable here: the first hardware run froze the whole box at
-    # exactly this point, so use the MIPS32r1 CACHE ops instead.
+    # ---- copy the verified payload into the cave exec buffer ----
+    # The heap is writable from this task (staging is assembled and
+    # CRC-checked there) but the 2026-12-03 hardware run showed that a jalr
+    # into it never reached the payload: probe stayed 0.  The cave itself is
+    # proven executable -- this loader runs from it -- so copy the image to
+    # the fixed buffer and execute there.  The buffer is 32-byte aligned so
+    # the CACHE ops below cover it exactly.
+    addiu   $t4, $s0, psz-base
+    lw      $t0, 0($t4)                      # remaining = payload_size
+    sltiu   $t1, $t0, 3201                    # fits payload (3200 bytes)?
+    beqz    $t1, too_big
+    nop
     addiu   $t4, $s0, staging-base
-    lw      $a0, 0($t4)
+    lw      $t6, 0($t4)                       # src
+    beqz    $t6, alloc_fail
+    nop
+    addiu   $t7, $s0, payload-base            # dst
+    move    $t2, $t0
+cpy_loop:
+    beqz    $t2, cpy_done
+    nop
+    lbu     $t3, 0($t6)
+    sb      $t3, 0($t7)
+    addiu   $t6, $t6, 1
+    addiu   $t7, $t7, 1
+    addiu   $t2, $t2, -1
+    b       cpy_loop
+    nop
+cpy_done:
+
+    addiu   $t0, $zero, 8
+    addiu   $t4, $s0, tstage-base
+    sw      $t0, 0($t4)
+    addiu   $t9, $s0, send_status-base
+    jalr    $t9
+    nop
+
+    # ---- flush D/I caches over the cave exec buffer ----
+    # SYNCI is not usable here: the first hardware run froze the whole box at
+    # exactly this point, so use the MIPS32r1 CACHE ops instead.  The start
+    # is cave+payload, which is aligned, so this is the same sequence the
+    # stage-1 bootloader runs over the decompressed app image on every boot.
+    addiu   $a0, $s0, payload-base
     addiu   $t4, $s0, psz-base
     lw      $a1, 0($t4)
     addiu   $t9, $s0, flush_fn-base
@@ -632,13 +679,25 @@ copy_done:
     jalr    $t9
     nop
 
-    # entry = staging; staging = 0
-    addiu   $t4, $s0, staging-base
-    lw      $t0, 0($t4)
+    # entry = cave exec buffer; the payload never runs from the heap
+    addiu   $t0, $s0, payload-base
     addiu   $t4, $s0, entry-base
     sw      $t0, 0($t4)
+    # until the first paint calls it, telemetry reports the jump address
+    addiu   $t4, $s0, probe-base
+    sw      $t0, 0($t4)
+
+    # release the heap staging buffer (the bitmap goes with the session)
+    addiu   $t4, $s0, staging-base
+    lw      $a0, 0($t4)
+    beqz    $a0, no_stage_free
+    nop
+    jal     0x8051f0e8
+    nop
+no_stage_free:
     addiu   $t4, $s0, staging-base
     sw      $zero, 0($t4)
+
     addiu   $t4, $s0, loaded-base
     addiu   $t0, $zero, 1
     sw      $t0, 0($t4)
@@ -648,6 +707,26 @@ copy_done:
     addiu   $t9, $s0, send_status-base
     jalr    $t9
     nop
+    b       recv_loop
+    nop
+
+too_big:
+    # payload does not fit the cave exec buffer: report 0xBADxxxxx (size in
+    # the low bits), drop the session so the sender can retry
+    addiu   $t4, $s0, psz-base
+    lw      $t0, 0($t4)
+    lui     $t1, 0x0bad
+    or      $t0, $t0, $t1
+    addiu   $t4, $s0, probe-base
+    sw      $t0, 0($t4)
+    addiu   $t0, $zero, 0x0bae
+    addiu   $t4, $s0, tstage-base
+    sw      $t0, 0($t4)
+    addiu   $t9, $s0, send_status-base
+    jalr    $t9
+    nop
+    addiu   $t4, $s0, session-base
+    sw      $zero, 0($t4)
     b       recv_loop
     nop
 
@@ -845,31 +924,40 @@ crc_done:
     nop
 
 # flush_fn(a0=start, a1=size)
-# Portable MIPS32r1 code-cache flush: write back+invalidate every D line that
-# intersects the buffer, then invalidate the matching I lines.  SYNCI is not
-# used because the NT78320 froze on it.
+# This is the sequence the stage-1 bootloader itself uses on this CPU after it
+# decompresses the application (stage1.dis 0x54D8/0x5530):
+#   pass 1: `cache 0x1` (D: index writeback + invalidate)
+#   pass 2: `cache 0x0` (I: index invalidate)
+# 32 bytes per step.  Index operations, unlike the "hit" ops 0x15/0x10 that
+# v27 shipped, do not compare tags; this exact code is executed on every boot
+# to make the freshly decompressed app fetchable, so it is the proven sequence
+# for this SoC.  The masks must be full 32-bit: an `andi 0xffe0` keeps only
+# the low 16 bits and turned 0x80C00000 into 0x00000000.
 flush_fn:
     beqz    $a1, fl_done
     nop
-    addu    $t0, $a0, $a1
-    addiu   $t0, $t0, 63           # cover the final partial line
-    # Align the start DOWN to 32 bytes.  The mask must be applied to the full
-    # 32-bit address: an `andi` with 0xffe0 keeps only the low 16 bits and
-    # reduced heap addresses such as 0x80c00000 to 0x00000000, which is what
-    # froze the box (cache/synci on an unmapped user address).
     lui     $t1, 0xffff
     ori     $t1, $t1, 0xffe0
-    and     $t1, $a0, $t1
-    sync
-fl_loop:
-    sltu    $t2, $t1, $t0
+    and     $t3, $a0, $t1           # start, aligned down to 32 bytes
+    addu    $t0, $a0, $a1
+    addiu   $t0, $t0, 31
+    and     $t0, $t0, $t1            # end, aligned up
+fl_d_loop:
+    sltu    $t2, $t3, $t0
+    beqz    $t2, fl_i_reset
+    nop
+    cache   0x1, 0($t3)               # D: index writeback + invalidate
+    b       fl_d_loop
+    addiu   $t3, $t3, 32
+fl_i_reset:
+    and     $t3, $a0, $t1
+fl_i_loop:
+    sltu    $t2, $t3, $t0
     beqz    $t2, fl_done
     nop
-    cache   0x15, 0($t1)           # D: hit writeback + invalidate
-    cache   0x10, 0($t1)           # I: hit invalidate
-    addiu   $t1, $t1, 32           # next line
-    b       fl_loop
-    nop
+    cache   0x0, 0($t3)               # I: index invalidate
+    b       fl_i_loop
+    addiu   $t3, $t3, 32
 fl_done:
     sync
     jr      $ra
@@ -1129,3 +1217,10 @@ line1:
     .space  64
 line2:
     .space  32
+    # fixed executable buffer for the network payload.  It lives inside the
+    # cave (RAM, executable -- the loader runs from the same region), so the
+    # loaded image never has to run from malloc'd heap.  Must be 32-byte
+    # aligned for the D/I CACHE sweep in flush_fn; 3200 bytes of capacity.
+    .align  5
+payload:
+    .space  3200

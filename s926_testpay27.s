@@ -30,9 +30,9 @@ pbase:
     nop
     move    $t1, $v0
     addiu   $t2, $zero, -1
-    beq     $t1, $t2, pay_out
+    beq     $t1, $t2, pay_fail
     nop
-    beqz    $t1, pay_out
+    beqz    $t1, pay_fail
     nop
     addiu   $t4, $s0, fd-pbase
     sw      $t1, 0($t4)
@@ -50,16 +50,36 @@ have_fd:
     ori     $t1, $t1, 0xA8C0
     sw      $t1, 4($t0)
 
-    addiu   $t1, $s0, salen-pbase
-    sw      $t0, 0x10($sp)
-    sw      $t1, 0x14($sp)
+    # send the 8-byte magic ONCE.  sendto(fd, buf, len, flags, to, tolen):
+    # 0x80772BD0 is the raw sendto and its 6th argument is the sockaddr
+    # LENGTH BY VALUE.  v27's payload called 0x80772D50 here, which is
+    # recvfrom and blocks forever waiting for a datagram on port 20003.
+    # The loader calls payloads from the paint hook, so that blocked the UI
+    # thread: the box froze with the last frame on screen.
+    addiu   $t4, $s0, done-pbase
+    lw      $t1, 0($t4)
+    bnez    $t1, pay_out
+    nop
+    addiu   $t1, $zero, 1
+    sw      $t1, 0($t4)
+
+    addiu   $t0, $s0, sa-pbase
+    sw      $t0, 0x10($sp)           # to    = &sa
+    addiu   $t0, $zero, 16
+    sw      $t0, 0x14($sp)           # tolen = 16 (by value)
     addiu   $t4, $s0, fd-pbase
     lw      $a0, 0($t4)
     addiu   $a1, $s0, msg-pbase
     addiu   $a2, $zero, 8
     move    $a3, $zero
-    jal     0x80772d50
+    jal     0x80772bd0
     nop
+
+pay_fail:
+    # socket failed: mark done so we do not retry on every paint
+    addiu   $t1, $zero, 1
+    addiu   $t4, $s0, done-pbase
+    sw      $t1, 0($t4)
 
 pay_out:
     lw      $s0, 0x38($sp)
@@ -69,6 +89,8 @@ pay_out:
 
     .align  2
 fd:
+    .word   0
+done:
     .word   0
 salen:
     .word   16

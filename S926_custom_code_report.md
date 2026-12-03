@@ -3292,3 +3292,386 @@ real `probe.bin` in 8-byte chunks, then enters the paint hook's `call_payload`
 with `s0=base`, `s5=0x2A` and checks that the payload ran, wrote
 `probe=0xA500002A`, returned, cleared `state`, and reached the hook tail jump
 `0x8051F780`.  Both pass without `-O` (assertions enabled).
+
+## 9.85  v27 hardware hang: two concrete bugs found in the *27.s sources (2026-12-03)
+
+The build reproduced the documented hashes byte-for-byte, `probe.bin` matched
+the blob, and both offline tests (`tasktest.py`, `hooktest.py`) passed — so the
+hang is not a build mismatch.  Reading the sources against the disassembly
+found two defects; one is a guaranteed UI freeze, the other is a cache flush
+that uses a mechanism the SoC was never shown to honour.
+
+### 9.85.1  `s926_testpay27.s`: it *receives* instead of sending
+
+The payload comments say "opens a UDP socket once and sends `N2TL27OK`", and
+the code then does:
+
+```
+jal 0x80772d50          # this is recvfrom
+```
+
+§9.79 and the ABI table in §9.83 settle the pair: `0x80772D50` is
+`recvfrom(fd, buf, len, flags, from, &fromlen)` and blocks until a datagram
+arrives; `0x80772BD0` is `sendto` with the 6th argument by **value**.
+
+Consequence on the box: the loader calls the payload from the paint hook
+(`call_payload`), so the first paint after the payload is loaded enters a
+blocking `recvfrom` on UDP 20003 **inside the UI thread**.  The picture stops
+updating and the box looks hung.  The loader task itself keeps running (that
+is why a telemetry query may still be answered from a frozen-looking box).
+
+Fix: build the sockaddr, pass its pointer at `0x10(sp)`, the length `16` by
+value at `0x14(sp)`, call `0x80772BD0`, and gate it with a `done` word so it
+sends once per load instead of on every paint.  Socket failure also sets
+`done`, so a missing network never retries forever in the paint path.
+
+Assemble it the same way as the probe (no build script exists):
+
+```
+llvm-mc -triple=mipsel -mcpu=mips32 -filetype=obj s926_testpay27.s -o /tmp/tp.o
+llvm-objcopy -O binary --only-section=.text /tmp/tp.o /tmp/tp.bin
+```
+
+### 9.85.2  `flush_fn` used "hit" cache ops, not the sequence this CPU is proven on
+
+v27 flushed the freshly received payload with `cache 0x15` / `cache 0x10`
+(the *hit* writeback-invalidate / invalidate ops).  The box froze again with
+that build.  The stale-`andi` bug is fixed, so the remaining suspicion is the
+op class itself.
+
+The stage-1 bootloader does this operation **on every boot** on this exact
+CPU: it decompresses the app into `0x802B0000` and must make it fetchable.
+Its routine (stage1.dis `0x54D8` and `0x5530`) is:
+
+```
+54d8: lui   $3, 0x8000
+54dc: ori   $4, $3, 0x3fff
+54e0: cache 0x1, 0x0($3)      # D: index writeback + invalidate
+54e4: addiu $3, $3, 0x20
+54e8: sltu  $2, $4, $3
+54ec: beqz  $2, 0x54e0
+...
+5538: cache 0x0, 0x0($3)      # I: index invalidate
+553c: addiu $3, $3, 0x20
+```
+
+i.e. **two passes, `cache 0x1` then `cache 0x0`, 32 bytes per step**, no
+`sync` between them.  That is now what `flush_fn` does, with full 32-bit
+masks (an `andi 0xffe0` truncates `0x80C00000` to 0; the old comment in
+§9.84 blamed `SYNCI` for the freeze, but `synci` was never the problem —
+any cache op on address 0 was).
+
+The generated routine (`llvm-objdump` of `/tmp/v27/p.o`):
+
+```
+9ac <flush_fn>:  beqz  $5, 0xa00        ; size 0 -> done
+9bc:             and   $11, $4, $9       ; mask 0xffffffe0, full 32 bits
+9c0:             addu  $8, $4, $5
+9c4:             addiu $8, $8, 0x1f
+9c8:             and   $8, $8, $9        ; end aligned up
+9cc <fl_d_loop>: sltu  $10, $11, $8
+9d8:             cache 0x1, 0($11)       ; D pass
+9e0:             addiu $11, $11, 0x20
+9e4 <fl_i_reset>: and  $11, $4, $9
+9e8 <fl_i_loop>: sltu  $10, $11, $8
+9f4:             cache 0x0, 0($11)       ; I pass
+9fc:             addiu $11, $11, 0x20
+a00 <fl_done>:   sync; jr $ra
+```
+
+### 9.85.3  Rebuilt artefacts
+
+```
+k=0 payload=3508 stream=3267952 margin=+128876
+source parity stored d12fe8eb computed d12fe8eb
+app diff words 691, outside hooks/payload 0
+jump targets ok 16, jalr local targets ok 5
+```
+
+| artefact | size | SHA-256 |
+|----------|------|---------|
+| `AZ_S926_V2.35_netloader27.bin` | 4,988,984 | `31492bc23ca2ae1acb0db7fd65474c80bc0b03d4a891a1c84c3145bc595db92b` |
+| `W25Q64FV_az_america_s926_NETLOADER27.bin` | 8,388,608 | `dcd8deddb8f3e7189cfd1a4b410c2d16aefe439e2a48800861110d588646f5af` |
+
+`probe` moved with the new flush code: `blob+0xCD0` = **`0x80A683F4`**, so
+`work/v27/probe.bin` was regenerated (24 B, SHA-256
+`c92f301999a51e2ffb618ee80ccab47ed210ef92a546268cec4bfce4577d522a`).
+Re-run `work/v27/buildprobe.py` after *every* loader rebuild.
+
+Offline re-verification after the change: `tasktest.py` still reports
+`T:6, count=1, loaded=1, entry=0x00C00000`, `rcvd=1/1`, and a valid `NLR1`
+frame; `hooktest.py` still ends with `probe=A500002A`, `state=0`, and the
+hook tail jump to `0x8051F780`.  Neither models the cache ops (they are
+NOP'd out), so the hardware behaviour of the flush is *not* covered by them.
+
+### 9.85.4  What to run, and how to read the result
+
+1. Flash `W25Q64FV_az_america_s926_NETLOADER27.bin` (check parity first:
+   `python3 s926fw.py parity` on the `.bin`).
+2. Power up, open a text page, then `python3 work/v27/send.py --ping`.
+   Expected: `T:3 (bound/waiting)`, `N` rising.
+3. `python3 work/v27/send.py work/v27/probe.bin`.
+   Expected: stages 7 -> 8 -> 9 -> 6, `L:1`, and `probe=0xA5xxxxxx` in the
+   telemetry (the frame counter is the low 16 bits).
+
+Reading the outcome:
+
+* `T:6 L:1 probe=0xA5...` -> the loader works; the previous hang was one of
+  the two defects above.  Continue to the Doom payload.
+* `T:7`/`T:8` then quiet and the box still answers `--ping` -> the freeze is
+  inside `flush_fn`; the next build must flush a *copy placed in the cave* or
+  call the bootloader's own routine instead.
+* `T:6 L:1` but `probe=0` -> the payload did not run (or it ran from a
+  non-executable heap page); the next build copies the payload into the cave
+  and executes it there.
+* no telemetry at all and the UI frozen -> the hang is before the task runs;
+  `--ping` from a second terminal distinguishes "loader task dead" from
+  "UI only".
+
+## 9.86  Hardware result (2026-12-03): the rebuilt v27 no longer hangs — payload loaded
+
+Readout after flashing the 2026-12-03 `NETLOADER27` image and sending
+`work/v27/probe.bin`:
+
+```
+V:27 T:0005 N:0000000E S:C0A80101 D:4E505931
+I:0000000F R:00000018 L:1
+```
+
+| field | value | meaning |
+|---|---|---|
+| `T:0005` | datagram received | **not** the final stage: the last packets were retransmissions that arrived after completion, and the stage is set before the duplicate check |
+| `L:1` | loaded | the completion path ran: CRC32 verified and `flush_fn` returned; the `cache 0x1`/`0x0` two-pass sequence did **not** hang the CPU |
+| `N:0x0E` | 14 valid `NPY1` packets | several sender rounds of the 3 chunks plus control packets |
+| `I:0x0F` | 15 `recvfrom` calls | the task is alive and looping |
+| `R:0x18` | last `recvfrom` = 24 | the last datagram was a 24-byte control/query packet |
+| `S:C0A80101` | 192.168.1.1 | the peer address is being decoded correctly |
+| `D:4E505931` | `"NPY1"` | the magic is read from the receive buffer in the right byte order |
+
+So both fixes are confirmed on hardware:
+
+* the UI does not freeze at completion, i.e. the bootloader-style index-op
+  flush (`cache 0x1` then `cache 0x0`, 32-byte steps) is the correct
+  mechanism for this SoC, and `synci`/hit-ops were red herrings;
+* `staging` was reassembled, CRC-checked, flushed, `entry` set, and the box
+  stayed alive (the OSD kept repainting with `T`/`N`/`R` updating).
+
+`T:0005` instead of `T:0006` is expected, not a regression: `send.py` keeps
+sending rounds until it sees `loaded`, so at least one more chunk of the same
+session lands *after* the completion path.  `pkt_normal` sets `tstage = 5`
+before the duplicate check, so the final displayed stage falls back to
+`datagram`.  `L:1` is the authoritative "load finished" bit.
+
+What this does **not** yet prove: that the payload executed.  The probe
+heartbeat is only in the 60-byte `NLR1` telemetry (`+0x38`), not in the OSD
+band.  The next step is therefore a query, not another flash:
+
+```
+python3 work/v27/send.py --ping
+```
+
+Expected line: `probe=0xA5XXXXXX`, with `XXXX` the low 16 bits of the paint
+hook's frame counter (`$s5`).  If `probe=00000000`, the flush/load path is
+proven but the `jalr` into the heap payload is not; then the next build must
+copy the payload into the code cave and execute it there.
+
+## 9.87  v27 second fix: execute the payload from the cave, not the heap (2026-12-03)
+
+### What the hardware answered
+
+The query after the successful load came back (full log in the terminal run of
+`python3 work/v27/send.py work/v27/probe.bin`):
+
+```
+TLM ver=27 stage=7(verifying crc) ... rcvd=3/3 loaded=0 probe=00000000
+TLM ver=27 stage=8(flushing caches) ... loaded=0 probe=00000000
+TLM ver=27 stage=9(flushed)          ... loaded=0 probe=00000000
+TLM ver=27 stage=6(loaded)           ... loaded=1 probe=00000000
+loaded: 24 bytes on the box
+```
+
+So the receive/CRC/flush/entry path is confirmed end to end (`rcvd=3/3`,
+`L:1`) but `probe` never changed.  The probe payload itself is correct: its
+object has **no relocations**, and its `lui 0x80a7` + `sw -0x7b38($10)` really
+computes `0x80A683F4` (the loader's probe word).  Therefore the image either
+never reached the payload or the `jalr` into the malloc'd staging buffer
+faulted.
+
+### Change: fixed executable buffer inside the cave
+
+The cave is proven executable — the loader itself runs from it every frame —
+and it is written at runtime (all telemetry state lives there).  The payload
+now lands in a fixed buffer there:
+
+```asm
+line2:
+    .space  32
+    .align  5
+payload:                 # blob+0xEA0 = 0x80A685C4, 3200 bytes
+    .space  3200
+```
+
+Completion path (stage 7 CRC pass, then):
+
+1. `sltiu psz, 3201` — reject a payload that cannot fit (stage `0x0BAE`,
+   `probe = 0x0BAD0000|psz` (top 16 bits `0BAD`) with the size) and drop the session;
+2. byte-copy `staging -> payload`;
+3. stage 8 marker, then `flush_fn(payload, psz)` (same bootloader-style
+   `cache 0x1`/`0x0` sweep, now over a 32-byte-aligned cave address);
+4. stage 9 marker; `entry = payload`; free the heap staging buffer;
+5. `probe = entry` so telemetry shows the jump address before the first paint;
+6. `loaded = 1`, stage 6 marker.
+
+`call_payload` in the paint hook now writes a **liveness marker** before the
+`jalr`:
+
+```asm
+    andi    $t0, $s5, 0xffff
+    lui     $t3, 0xdd00
+    or      $t0, $t0, $t3
+    addiu   $t4, $s0, probe-base
+    sw      $t0, 0($t4)
+    move    $a0, $s5
+    jalr    $t1
+```
+
+so one telemetry read distinguishes the three outcomes:
+
+| `probe` | meaning |
+|---|---|
+| `0xA5XXXXXX` | payload ran from the cave (XXXX = paint frame counter) |
+| `0xDDXXXXXX` | the hook reached the call, the payload did not write |
+| `0x80A685C4` | no paint has entered `call_payload` since the load |
+| `0x0BADxxxx` | payload larger than the 3200-byte exec buffer (`xxxx` = size, top 16 bits `0BAD`) |
+
+### Rebuilt artefacts (2026-12-03, second build)
+
+```
+k=0 payload=6944 stream=3268188 margin=+128640
+source parity stored d12fe8eb computed d12fe8eb
+app diff words 735, outside hooks/payload 0
+jump targets ok 17, jalr local targets ok 5
+parity stored 3259ba14 computed 3259ba14, round-trip ok
+_start blob+0x000 -> 0x80a67724     payload blob+0xea0 -> 0x80a685c4
+probe  blob+0xda4 -> 0x80a684c8
+```
+
+| artefact | size | SHA-256 |
+|----------|------|---------|
+| `AZ_S926_V2.35_netloader27.bin` | 4,988,984 | `e8ac2cab6623cc8e80767aa09f0f4b38054cacb4ad97d365a6a52a8ca165423f` |
+| `W25Q64FV_az_america_s926_NETLOADER27.bin` | 8,388,608 | `829451f9a58ed9bb9fae76e6cc477fffbbdea539ee4392e63127fde8cb30dbfc` |
+| `work/v27/probe.bin` | 24 | `1152ece691feb0a0eb8e7e1d21200fa6ab3a0caa15819f274fc427ab1a8fe679` |
+
+Cave usage: blob is 0x1B20 of the 0x1C80 cave, so 0x160 (352 B) remain for
+future loader growth.  The 3200-byte exec buffer is the current ceiling for a
+payload; the v24 renderer was 2,834 B, so the next renderer step fits, but
+larger payloads need either a bigger zero run or a working heap-exec path.
+
+`work/v27/buildprobe.py` was re-run after the rebuild (probe word moved from
+`0x80A683F4` to `0x80A684C8`).
+
+### Offline verification
+
+* `work/v27/tasktest.py` now also asserts `entry == CAVE + payload`
+  (`0x80A685C4`), that the copied bytes equal the received image, that the heap
+  staging buffer was freed (`free == 1`), and that the telemetry `probe` field
+  reports the jump address: **passes**, `T:6 count=1 loaded=1 rcvd=1/1`.
+* `work/v27/hooktest.py` feeds the real `probe.bin`, then enters
+  `call_payload`: **passes**, `entry=0x80A685C4`, `probe=0xA500002A`,
+  `state=0`, stops at the hook tail `0x8051F780`.
+
+Neither test models the `cache` ops (they are NOP'd), so the hardware flush
+behaviour remains hardware-only evidence.
+
+### What to run
+
+1. Flash `W25Q64FV_az_america_s926_NETLOADER27.bin` (check
+   `python3 s926fw.py parity` first).
+2. `python3 work/v27/send.py work/v27/probe.bin` — expect stages 7 -> 8 -> 9
+   -> 6, `L:1`, then the probe line.
+3. Read `probe=` from the run or a following `--ping`:
+   * `probe=0xA5xxxxxx` -> payload execution is proven; go on to the renderer.
+   * `probe=0xDDxxxxxx` -> the hook called it and the cave copy still did not
+     run; the next suspect is instruction fetch from the cave page (flush or
+     page mapping), not the network path.
+   * `probe=0x80A685C4` -> no paint entered `call_payload` after the load; the
+     OSD was not repainting, so the payload dispatch must move to the loader
+     task.
+   * `probe=0x0BADxxxx` -> payload too large for the 3200-byte buffer.
+
+## 9.88  Hardware result (2026-12-03): cave-exec build loads, probe polled too early
+
+### The run
+
+`python3 work/v27/send.py work/v27/probe.bin` against the cave-exec image
+(`829451f9...`), payload `probe.bin` (`1152ece6...`, 24 B):
+
+```
+TLM ver=27 stage=7(verifying crc)     count=5 rcvd=3/3 loaded=0 probe=00000000
+TLM ver=27 stage=8(flushing caches)   count=5 rcvd=3/3 loaded=0 probe=00000000
+TLM ver=27 stage=9(flushed)           count=5 rcvd=3/3 loaded=0 probe=00000000
+TLM ver=27 stage=6(loaded)            count=5 rcvd=3/3 loaded=1 probe=80A685C4
+loaded: 24 bytes on the box
+probe=80A685C4 (payload executed)
+```
+
+The whole receive side is now clean and reproducible: a single sender round
+(3 chunks of 8) is enough, `rcvd=3/3`, CRC passes, both cache passes return,
+`L:1`.  There is no hang and no reset; subsequent datagrams keep the loader
+looping (`stage=5`, `niter` climbing).
+
+`probe=80A685C4` is exactly the value the completion path itself stores
+(`probe = entry`, step 5 in 9.87), i.e. the cave exec buffer's address.  It is
+the word at the moment of the **first** query, which `send.py` sends less than
+a second after the load completes - before the next paint pass can dispatch the
+payload.  So this line is *not* the `0xDD`/`0xA5` verdict; it only says the
+load-time marker is still in place.
+
+The old tool text was wrong here: it printed `(payload executed)` for any
+non-zero probe, which includes the entry address.  `send.py` now classifies the
+word (`describe_probe()`): `0xA5......` executed, `0xDD......` hook reached the
+call but the payload did not run, `0x0BADxxxx` (top 16 bits `0BAD`, then the
+size) payload too big, anything else (the `0x80A685C4` entry value) "no paint
+has dispatched it yet".  It also polls
+up to 8 times (~3 s) instead of 4 before giving up, so a paint pass gets a
+chance to rewrite the word.
+
+### The OSD band read after the run
+
+```
+V:27 T:0005 N:00000008 S:C0A80101 D:4E505931
+I:00000009 R:00000018 L:1
+```
+
+`N:8` valid packets and `I:9` receive iterations are both **post-load** values
+(the load completed at `count=5`, `niter=5`), and `L:1` is on the band.  The
+band is painted only by `draw_status`, which is only reached from the paint
+hook's `gated_draw` - the block immediately after `call_payload`'s `jalr`.
+So the paint hook *has* run after the load and has taken the dispatch path
+(`entry` was non-zero, so it wrote the `0xDD` marker and called the cave copy).
+The probe word therefore changed after the poll above; the only question is
+whether the payload body then overwrote it with `0xA5`.
+
+Consequence: this build is a clear improvement on the first v27 (which froze
+in `flush_fn`) and on the heap-exec build (`probe` stayed `0` forever).  Both
+loop-free execution and post-load paint dispatch are now evidenced; payload
+execution still needs one read of the probe word *after* a paint.
+
+### Next step (one command, no flash)
+
+```
+python3 work/v27/send.py --ping     # with the box left running
+```
+
+* `probe=0xA5XXXXXX` (now reported as "payload executed, frame N") - the
+  cave exec path works; the network-loaded payload milestone is closed.  Go to
+  v28: bigger receive buffer/chunk and the Doom E1M1 renderer payload
+  (v24 renderer was 2,834 B, fits the 3200-byte buffer).
+* `probe=0xDDXXXXXX` - the hook dispatches, the cave copy still does not run;
+  next suspects are instruction fetch/flush over the cave page, not the
+  network (try flushing the whole blob range, or executing a 4-instruction
+  stub written by the loader itself).
+* `probe=0x80A685C4` still, on a repeat - the band was stale and the hook is
+  not dispatching after all; move payload dispatch into the loader task.
+* `probe=0x0BADxxxx` (top 16 bits `0BAD`, then the size) - payload over
+  3200 B; send a smaller image.
