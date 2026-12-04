@@ -162,6 +162,18 @@ paint_go:
     nop
 
 paint_now:
+    .ifdef WAD_WIREFRAME
+    addiu   $t4, $s0, fbuf-base
+    lw      $a1, 0($t4)
+    addiu   $t4, $s0, fsize-base
+    lw      $a2, 0($t4)
+    move    $a0, $s3
+    addiu   $t9, $s0, paint_wireframe-base
+    addiu   $sp, $sp, -16              # O32 argument home area
+    jalr    $t9
+    nop
+    addiu   $sp, $sp, 16
+    .else
     addiu   $t4, $s0, palptr-base
     lw      $a2, 0($t4)
     beqz    $a2, gated_draw
@@ -174,6 +186,7 @@ paint_now:
     addiu   $t9, $s0, paint_titlepic-base
     jalr    $t9
     nop
+    .endif
 
 gated_draw:
     # redraw our band every 4th paint
@@ -476,6 +489,7 @@ pal_xor:
     addiu   $t4, $s0, palxor-base
     sw      $t0, 0($t4)
 
+    .ifndef WAD_WIREFRAME
     # ---- find TITLEPIC (lump 601, the 320x200 title picture) -----------
     addiu   $t4, $s0, titptr-base
     sw      $zero, 0($t4)
@@ -528,6 +542,7 @@ ft_next:
     lw      $t1, 0($t4)
     beqz    $t1, parse_bad
     nop
+    .endif
 
     addiu   $t0, $zero, 1
     addiu   $t4, $s0, ready-base

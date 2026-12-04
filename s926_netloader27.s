@@ -59,6 +59,23 @@
     .set noat
     .text
     .globl _start
+    .ifdef USB_RENDERER
+    .equ loader_version, 28
+    .equ max_payload, 4448
+    .equ payload, 0x80a85e60
+    .else
+    .equ loader_version, 27
+    .equ max_payload, 3200
+    .endif
+
+    .macro payload_address reg
+    .ifdef USB_RENDERER
+    lui     \reg, 0x80a8
+    ori     \reg, \reg, 0x5e60
+    .else
+    addiu   \reg, $s0, payload-base
+    .endif
+    .endm
 
 # ---------------------------------------------------------------- A: paint --
     .rept   12
@@ -145,6 +162,13 @@ call_payload:
     lw      $t1, 0($t4)
     beqz    $t1, gated_draw
     nop
+    .ifdef USB_RENDERER
+    # Keep the callback's last result visible between paint passes.
+    addiu   $t4, $s0, probe-base
+    lw      $t0, 0($t4)
+    bne     $t0, $t1, payload_args
+    nop
+    .endif
     # liveness marker: 0xDD in the top byte means "the hook reached the
     # call".  The payload overwrites it with 0xA5 when it really runs, so a
     # telemetry read distinguishes "hook never called" (0 or the jump
@@ -154,7 +178,17 @@ call_payload:
     or      $t0, $t0, $t3
     addiu   $t4, $s0, probe-base
     sw      $t0, 0($t4)
+    .ifdef USB_RENDERER
+payload_args:
+    .endif
     move    $a0, $s5
+    .ifdef USB_RENDERER
+    addiu   $t3, $s0, wad_buffer-base
+    lw      $a1, 0($t3)
+    addiu   $t3, $s0, wad_size-base
+    lw      $a2, 0($t3)
+    move    $a3, $t4
+    .endif
     jalr    $t1
     nop
 
@@ -398,7 +432,7 @@ tx_skip:
     # ---- control packets ----
     bnez    $s4, pkt_normal
     nop
-    addiu   $t1, $zero, 0xffff
+    ori     $t1, $zero, 0xffff        # seq from lhu is zero-extended
     bne     $s3, $t1, ctl_query
     nop
     # set chunk size: 1..8 only (24 + 8 = the proven 32-byte recv buffer)
@@ -415,7 +449,7 @@ tx_skip:
     b       recv_loop
     nop
 ctl_query:
-    addiu   $t1, $zero, 0xfffe
+    ori     $t1, $zero, 0xfffe
     bne     $s3, $t1, recv_loop
     nop
     addiu   $t9, $s0, send_status-base
@@ -616,6 +650,32 @@ copy_done:
     bne     $v0, $t1, crc_fail
     nop
 
+    .ifdef USB_RENDERER
+    addiu   $t3, $s0, wad_buffer-base
+    lw      $t0, 0($t3)
+    bnez    $t0, wad_ready_for_payload
+    nop
+    addiu   $t0, $zero, 10
+    addiu   $t3, $s0, tstage-base
+    sw      $t0, 0($t3)
+    addiu   $t9, $s0, send_status-base
+    jalr    $t9
+    nop
+    addiu   $t9, $s0, load_usb_wad-base
+    jalr    $t9
+    nop
+    bnez    $v0, wad_ready_for_payload
+    addiu   $t0, $zero, 0x0baf
+    addiu   $t3, $s0, tstage-base
+    sw      $t0, 0($t3)
+    addiu   $t9, $s0, send_status-base
+    jalr    $t9
+    nop
+    b       crc_fail
+    nop
+wad_ready_for_payload:
+    .endif
+
     addiu   $t0, $zero, 8
     addiu   $t4, $s0, tstage-base
     sw      $t0, 0($t4)
@@ -632,14 +692,14 @@ copy_done:
     # the CACHE ops below cover it exactly.
     addiu   $t4, $s0, psz-base
     lw      $t0, 0($t4)                      # remaining = payload_size
-    sltiu   $t1, $t0, 3201                    # fits payload (3200 bytes)?
+    sltiu   $t1, $t0, max_payload+1
     beqz    $t1, too_big
     nop
     addiu   $t4, $s0, staging-base
     lw      $t6, 0($t4)                       # src
     beqz    $t6, alloc_fail
     nop
-    addiu   $t7, $s0, payload-base            # dst
+    payload_address $t7            # dst
     move    $t2, $t0
 cpy_loop:
     beqz    $t2, cpy_done
@@ -665,7 +725,7 @@ cpy_done:
     # exactly this point, so use the MIPS32r1 CACHE ops instead.  The start
     # is cave+payload, which is aligned, so this is the same sequence the
     # stage-1 bootloader runs over the decompressed app image on every boot.
-    addiu   $a0, $s0, payload-base
+    payload_address $a0
     addiu   $t4, $s0, psz-base
     lw      $a1, 0($t4)
     addiu   $t9, $s0, flush_fn-base
@@ -680,7 +740,7 @@ cpy_done:
     nop
 
     # entry = cave exec buffer; the payload never runs from the heap
-    addiu   $t0, $s0, payload-base
+    payload_address $t0
     addiu   $t4, $s0, entry-base
     sw      $t0, 0($t4)
     # until the first paint calls it, telemetry reports the jump address
@@ -823,7 +883,7 @@ send_status:
     lui     $t1, 0x3152
     ori     $t1, $t1, 0x4C4E
     sw      $t1, 0($t0)
-    addiu   $t1, $zero, 27
+    addiu   $t1, $zero, loader_version
     sw      $t1, 4($t0)
 
     addiu   $t2, $s0, tstage-base
@@ -992,7 +1052,7 @@ draw_status:
     sb      $t1, 1($t0)
     addiu   $t1, $zero, 0x32
     sb      $t1, 2($t0)
-    addiu   $t1, $zero, 0x37
+    addiu   $t1, $zero, 0x30+loader_version-20
     sb      $t1, 3($t0)
     addiu   $t1, $zero, 0x20
     sb      $t1, 4($t0)
@@ -1217,6 +1277,9 @@ line1:
     .space  64
 line2:
     .space  32
+    .ifdef USB_RENDERER
+    .include "usb_wad.s"
+    .else
     # fixed executable buffer for the network payload.  It lives inside the
     # cave (RAM, executable -- the loader runs from the same region), so the
     # loaded image never has to run from malloc'd heap.  Must be 32-byte
@@ -1224,3 +1287,4 @@ line2:
     .align  5
 payload:
     .space  3200
+    .endif
