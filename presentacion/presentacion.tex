@@ -1,0 +1,91 @@
+% ===========================================================================
+%  AZ America S926 — Ingeniería inversa y port de Doom
+%  Presentación de 60 minutos · LaTeX + Beamer
+%  Compilar con: lualatex presentacion.tex (dos veces)
+% ===========================================================================
+\documentclass[aspectratio=169,9pt]{beamer}
+\input{theme}
+
+\title{De un receptor cerrado a Doom}
+\subtitle{Ingeniería inversa del AZ America S926}
+\author{Alejandro Oquendo · Hacklab Brickheads}
+\date{Diciembre 2026}
+
+\begin{document}
+
+% ---------------------------------------------------------------------------
+%  Portada
+% ---------------------------------------------------------------------------
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture,overlay]
+  \fill[ink] (current page.south west) rectangle (current page.north east);
+
+  % Imagen de la derecha, recortada a sangre
+  \begin{scope}
+    \clip ([xshift=-7.35cm]current page.north east)
+       rectangle (current page.south east);
+    \node[inner sep=0] at ([xshift=-3.65cm]current page.east)
+      {\includegraphics[height=9.0cm]{../doom.jpeg}};
+    \fill[ink,opacity=0.42]
+      ([xshift=-7.35cm]current page.north east) rectangle (current page.south east);
+  \end{scope}
+  \draw[accent,line width=2.2pt]
+    ([xshift=-7.35cm]current page.north east) -- ([xshift=-7.35cm]current page.south east);
+
+  % Texto
+  \node[anchor=west,text=accent,font=\fontsize{7.6}{9}\selectfont\bfseries]
+    at ([xshift=0.95cm,yshift=3.30cm]current page.west)
+    {INGENIERÍA INVERSA \;·\; AZ AMERICA S926 \;·\; NT78320};
+  \node[anchor=west,text=paper,font=\fontsize{27}{31}\selectfont\bfseries,text width=7.35cm]
+    at ([xshift=0.95cm,yshift=1.55cm]current page.west)
+    {De un receptor\\ cerrado a Doom};
+  \node[anchor=west,text=paper!72,font=\fontsize{10.4}{13}\selectfont,text width=7.3cm]
+    at ([xshift=0.95cm,yshift=-0.55cm]current page.west)
+    {Método, progreso y anatomía del port sobre un SoC MIPS desconocido};
+  \fill[accent] ([xshift=0.95cm,yshift=-2.10cm]current page.west)
+    rectangle ([xshift=3.0cm,yshift=-2.14cm]current page.west);
+  \node[anchor=west,text=paper!80,font=\fontsize{8.8}{10}\selectfont]
+    at ([xshift=0.95cm,yshift=-2.35cm]current page.west)
+    {Alejandro Oquendo \;·\; Hacklab Brickheads};
+  \node[anchor=west,text=paper!55,font=\fontsize{8.2}{10}\selectfont]
+    at ([xshift=0.95cm,yshift=-2.90cm]current page.west)
+    {Charla técnica \;·\; 60 minutos \;·\; Diciembre 2026};
+\end{tikzpicture}
+\end{frame}
+
+% ---------------------------------------------------------------------------
+%  Agenda
+% ---------------------------------------------------------------------------
+\begin{frame}{Hoja de ruta}
+\kicker{60 minutos, seis bloques}
+\vspace{0.30cm}
+{\fontsize{9.0}{11}\selectfont
+\renewcommand{\arraystretch}{1.38}
+\begin{tabular}{@{}c@{\hspace{4mm}}l@{\hspace{4mm}}r@{\hspace{6mm}}p{6.9cm}@{}}
+\toprule
+ & \textbf{Bloque} & \textbf{min} & \textbf{Qué cubre} \\
+\midrule
+\rowcolor{accent!6} 05 & El dispositivo y el problema & 5 & Qué es el S926, qué sabíamos y qué faltaba. \\
+10 & Método y formato & 10 & Del dump SPI al contenedor LZMA y la paridad. \\
+10 & Ejecutar código propio & 10 & Hooks, caves, reglas del payload y verificación. \\
+\rowcolor{accent!6} 08 & Progreso en hardware & 8 & De Hello World al WAD de 11 MB en RAM. \\
+15 & El port de Doom & 15 & Motor, datos, píxeles, entrada y carga dinámica. \\
+\rowcolor{accent!6} 12 & Resultados y lecciones & 12 & Qué funciona, qué costó y qué queda por delante. \\
+\bottomrule
+\end{tabular}}
+\vspace{0.30cm}
+\begin{keybox}
+{\small\bfseries La tesis:} no hizo falta romper criptografía. Hizo falta entender el arranque, el formato y el contexto de ejecución del firmware.
+\end{keybox}
+\end{frame}
+
+\input{01_contexto}
+\input{02_metodo}
+\input{03_ejecucion}
+\input{04_progreso}
+\input{05_doom}
+\input{06_resultados}
+\input{07_cierre}
+\input{08_backup}
+
+\end{document}

@@ -1,0 +1,122 @@
+% ===========================================================================
+%  03 · Ejecutar código propio
+% ===========================================================================
+\section{Ejecutar código propio}
+\sectionframe{03}{Ejecutar código propio}{Sin linker, sin sistema operativo y sin depurador: las reglas del juego.}
+
+\begin{frame}{Anatomía de un hook}
+\vspace{0.1cm}
+\begin{center}
+\begin{tikzpicture}[
+  box/.style={draw=line,fill=white,rounded corners=1.2mm,align=left,inner sep=2.4mm,font=\fontsize{7.4}{9}\selectfont},
+  lab/.style={font=\fontsize{6.6}{8}\selectfont\bfseries,text=paper,fill=accent,rounded corners=0.7mm,inner sep=1.8pt},
+  arr/.style={-{Stealth[length=2mm]},line width=0.7pt,accent!70}
+]
+\node[box,text width=5.35cm] (fn) at (0,0)
+  {\textbf{\addr{0x8064F0A8}} \;·\; API de texto OSD\\[1pt]
+   \texttt{d8ffbd27 \; addiu sp,sp,-0x28}\\
+   \texttt{... \; prologo original ...}\\
+   {\color{accent}\bfseries j 0x80964240} \;\; {\color{muted}// 0x08259090}};
+\node[lab,anchor=south west] at (fn.north west) {FUNCIÓN ORIGINAL};
+
+\node[box,text width=5.6cm] (cave) at (7.1,0)
+  {\textbf{\addr{0x80964240}} \;·\; cave de 1{,}3 KB\\[1pt]
+   guardar \texttt{a0–a3}, \texttt{ra} y args de pila\\
+   llamar a la API real / pintar\\
+   restaurar registros\\
+   {\color{accent2}\bfseries j 0x8064F0B8} \;\; {\color{muted}// vuelve al cuerpo}};
+\node[lab,anchor=south west,fill=accent2] at (cave.north west) {PAYLOAD};
+
+\draw[arr] (fn.east) -- node[above=1pt,font=\fontsize{6.6}{8}\selectfont,text=muted] {j cave} (cave.west);
+\draw[arr,dashed] (cave.south) to[bend right=14]
+  node[below=1pt,font=\fontsize{6.6}{8}\selectfont,text=muted] {replay} (fn.south);
+\end{tikzpicture}
+\end{center}
+\vspace{0.16cm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.53\textwidth}
+\begin{itemize}\setlength{\itemsep}{1.2pt}
+\item El hook es una sola palabra: \texttt{j cave}, más su delay slot.
+\item El payload reubica el prólogo que pisó y vuelve al punto exacto.
+\item La cave está en una zona de ceros del propio binario: no hay que añadir secciones.
+\end{itemize}
+\end{column}
+\begin{column}{0.44\textwidth}
+\begin{keybox}
+{\small\bfseries Contrato:} el código original no se pierde; se reubica. Si el hook no vuelve, la UI se congela.
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Reporte §9.15–9.19, 9.76.}
+\end{frame}
+
+\begin{frame}{Las reglas no escritas del payload}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.48\textwidth}
+\begin{card}
+\kicker{Sin linker}
+{\footnotesize Un \texttt{jal} local cae en \addr{0x8000026c}, no en la cave.}\\[1pt]
+{\footnotesize\bfseries Solución:} \texttt{addiu \$t9, \$s0, helper-base} + \texttt{jalr \$t9}.
+\end{card}
+\vspace{0.8mm}
+\begin{card}
+\kicker{Alineación}
+{\footnotesize Un \texttt{ptab} en \texttt{0x719} colgó la caja por Address Error.}\\[1pt]
+{\footnotesize\bfseries Solución:} \texttt{.align 2} y aserciones en el build.
+\end{card}
+\end{column}
+\begin{column}{0.48\textwidth}
+\begin{card}
+\kicker{Coherencia de caché}
+{\footnotesize Código en D-cache: escribirla e invalidar I-cache antes del \texttt{jalr}.}\\[1pt]
+{\footnotesize\bfseries Secuencia:} \texttt{cache 0x1} (D) y \texttt{cache 0x0} (I), 32 B.
+\end{card}
+\vspace{0.8mm}
+\begin{card}
+\kicker{Contexto}
+{\footnotesize La librería gráfica toma un lock que la tarea ya tiene: autodeadlock.}\\[1pt]
+{\footnotesize\bfseries Solución:} pintar desde otro hook o escribir píxeles.
+\end{card}
+\end{column}
+\end{columns}
+\vspace{0.10cm}
+\begin{keybox}
+{\footnotesize\bfseries El patrón:} desplazar el prólogo, llamar con \texttt{addiu/jalr}, alinear y volver al punto exacto.
+\end{keybox}
+\src{Reporte §9.64, 9.71, 9.84–9.85 y 9.15–9.19.}
+\vspace{-2pt}
+\end{frame}
+
+\begin{frame}[fragile]{Verificar antes de flashear}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.50\textwidth}
+\kicker{Checklist de build}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{2pt}
+\item Round-trip LZMA: descomprimir reproduce el stream.
+\item Paridad recalculada y almacenada: \texttt{stored == computed}.
+\item Diff de palabras: solo hook y cave; el resto, idéntico a stock.
+\item \texttt{BootManager} emulado: \texttt{check\_image == 1}.
+\item Unicorn: pila balanceada, saltos resueltos, retorno correcto.
+\item SHA-256 de cada artefacto y del SPI final.
+\end{itemize}
+\end{column}
+\begin{column}{0.47\textwidth}
+\kicker{Salida típica de build}
+\begin{lstlisting}
+k=24 payload=2149 stream=3267076 margin=+348
+parity stored 0x5252f110 == computed
+round-trip ok
+app diff words 408, outside hooks/payload 0
+jump targets ok: 13
+\end{lstlisting}
+\vspace{2mm}
+\begin{keybox}
+{\footnotesize La caja es el juez final. El emulador no demuestra que funcione: demuestra que no falla por una tontería.}
+\end{keybox}
+\end{column}
+\end{columns}
+\vspace{0.1cm}
+{\footnotesize\color{muted}El mismo pipeline se usó para decenas de builds: GPIOMON, PANELTEST, FBPROBE, DRAWLIVES, WADFRAME, NETLOADER y DOOM.}
+\src{Reporte §9.76 y §9.85.3.}
+\end{frame}

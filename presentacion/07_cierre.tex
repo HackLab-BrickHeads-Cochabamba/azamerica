@@ -1,0 +1,155 @@
+% ===========================================================================
+%  07 · Cierre y trabajo futuro
+% ===========================================================================
+\section{Cierre y trabajo futuro}
+\sectionframe{07}{Cierre y trabajo futuro}{Lo que ya es posible, lo que sigue siendo difícil y lo que viene después.}
+
+\begin{frame}{Tres caminos abiertos}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.32\textwidth}
+\begin{card}
+\kicker{Linux nativo}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{0.4pt}
+\item Arrancar un kernel MIPS en RAM con initramfs.
+\item Consola UART primero; HDMI después.
+\item Heredar el plano de $720\times576$ y su \emph{commit}.
+\item EHCI + HID para teclado y USB.
+\item Conservar el bootloader de fábrica para DDR.
+\end{itemize}
+\end{card}
+\end{column}
+\begin{column}{0.32\textwidth}
+\begin{card}
+\kicker{Metal Slug X}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{0.4pt}
+\item 400 MHz MIPS32, sin FPU.
+\item 44 MB de \texttt{AppPool} compartidos.
+\item Neo Geo: $\approx$63 MB de regiones antes del runtime.
+\item \emph{Commit} de 37–49 ms frente a 16{,}9 ms de frame.
+\item Candidatos: FB Alpha 2012, Geolith.
+\end{itemize}
+\end{card}
+\end{column}
+\begin{column}{0.32\textwidth}
+\begin{card}
+\kicker{Wikipedia + LLM}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{0.4pt}
+\item ZIM de 3{,}8 GB o 12 GB en USB.
+\item \texttt{libzim} o lector propio bajo Linux.
+\item TinyStories 15M Q8: 17{,}1 MB, 1{,}3 tok/s.
+\item Q4: 1{,}45 tok/s, paridad aún sin verificar.
+\item Referencia PC: Qwen2.5-0.5B Q4.
+\end{itemize}
+\end{card}
+\end{column}
+\end{columns}
+\vspace{0.2cm}
+\begin{keybox}
+{\footnotesize\bfseries El orden importa:} primero ejecución y datos; después píxeles; al final, un sistema completo.
+\end{keybox}
+\src{\file{S926\_linux\_port\_plan.md}, \file{S926\_metal\_slug\_x\_context.md} y \file{S926\_offline\_wikipedia\_llm\_investigation.md}.}
+\end{frame}
+
+\begin{frame}{Los límites, sin adornos}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.48\textwidth}
+\begin{card}
+\kicker{Lo que todavía no está}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1.0pt}
+\item \textbf{Audio PCM:} Doom corre mudo; falta el camino al DSP.
+\item \textbf{HDMI nativo:} hoy se hereda el OSD del firmware.
+\item \textbf{Rendimiento:} el \emph{commit} del OSD domina.
+\item \textbf{Estabilidad:} faltan pruebas de horas y térmicas.
+\item \textbf{Herramientas:} \file{zip2006.exe} exige Wine.
+\end{itemize}
+\end{card}
+\end{column}
+\begin{column}{0.48\textwidth}
+\begin{card}
+\kicker{Lo que sí quedó demostrado}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1.0pt}
+\item El contenedor es reproducible byte a byte.
+\item El \emph{flash} SPI es recuperable con un zócalo y un programador.
+\item El firmware presta heap, ficheros, red e input.
+\item Un motor de 1993 se adapta con cinco servicios.
+\item El menú del producto puede lanzar código nuevo.
+\end{itemize}
+\end{card}
+\vspace{2mm}
+\begin{tealbox}
+{\footnotesize La diferencia entre un experimento y un port es la posibilidad de repetirlo.}
+\end{tealbox}
+\end{column}
+\end{columns}
+\vspace{0.08cm}
+\begin{keybox}
+{\footnotesize\bfseries La parte incómoda:} nada salió de un único hallazgo, sino de medir cada hipótesis.
+\end{keybox}
+\vspace{-3pt}
+\end{frame}
+
+\begin{frame}{Lo que me llevo}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.49\textwidth}
+\begin{card}
+\iconnum{1}{El binario no miente, pero tampoco habla}\par
+\vspace{0pt}
+{\footnotesize Cadenas, \emph{boot log} y hashes dijeron más que cualquier suposición.}
+\end{card}
+\vspace{0.7mm}
+\begin{card}
+\iconnum{2}{La caja es el mejor depurador}\par
+\vspace{0pt}
+{\footnotesize Una banda en el OSD convierte cada arranque en una sesión de observación.}
+\end{card}
+\end{column}
+\begin{column}{0.49\textwidth}
+\begin{card}
+\iconnum{3}{Los límites son parte del diseño}\par
+\vspace{0pt}
+{\footnotesize Sin linker, sin FPU y sin framebuffer: cada límite acercó la solución buena.}
+\end{card}
+\vspace{0.7mm}
+\begin{card}
+\iconnum{4}{Portar es adaptar, no reescribir}\par
+\vspace{0pt}
+{\footnotesize DoomGeneric no cambió; cambió el mundo de cinco funciones debajo.}
+\end{card}
+\end{column}
+\end{columns}
+\vspace{0.14cm}
+\begin{darkbox}
+{\fontsize{14}{17}\selectfont\bfseries\color{paper}«Si corre en el televisor, el resto es solo ingeniería.»}\\[2pt]
+{\fontsize{7.4}{9}\selectfont\color{paper!60}Diecinueve días de trabajo, resumidos en una frase.}
+\end{darkbox}
+\end{frame}
+
+\begin{frame}[plain]
+\begin{tikzpicture}[remember picture,overlay]
+  \fill[ink] (current page.south west) rectangle (current page.north east);
+  \fill[accent!16] (current page.south east) ++(-3.0,3.0) circle (2.6);
+  \fill[accent!9] (current page.south east) ++(-1.2,1.2) circle (1.5);
+  \node[anchor=west,text=accent,font=\fontsize{8}{10}\selectfont\bfseries]
+    at ([xshift=0.95cm,yshift=2.55cm]current page.west)
+    {FIN DE LA CHARLA \;·\; AZ AMERICA S926};
+  \node[anchor=west,text=paper,font=\fontsize{34}{38}\selectfont\bfseries]
+    at ([xshift=0.95cm,yshift=1.25cm]current page.west)
+    {¿Preguntas?};
+  \fill[accent] ([xshift=0.98cm,yshift=0.15cm]current page.west)
+    rectangle ([xshift=3.0cm,yshift=0.10cm]current page.west);
+  \node[anchor=west,text=paper!72,font=\fontsize{10.5}{13}\selectfont,text width=8.4cm]
+    at ([xshift=0.95cm,yshift=-0.45cm]current page.west)
+    {El reporte completo, los fuentes del port y los artefactos de cada build están en el repositorio.};
+  \node[anchor=west,text=paper!50,font=\fontsize{8}{10}\selectfont]
+    at ([xshift=0.95cm,yshift=-1.75cm]current page.west)
+    {\texttt{S926\_custom\_code\_report.md} \;·\; \texttt{work/doomgeneric/} \;·\; \texttt{presentacion/}};
+  \node[anchor=west,text=paper!72,font=\fontsize{8.2}{10}\selectfont,align=left]
+    at ([xshift=0.95cm,yshift=-2.55cm]current page.west)
+    {Alejandro Oquendo · Hacklab Brickheads\\[1pt]Diciembre 2026 · 60 minutos};
+\end{tikzpicture}
+\end{frame}

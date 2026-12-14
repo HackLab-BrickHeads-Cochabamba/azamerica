@@ -1,0 +1,16 @@
+# Local build products, firmware dumps, and game data
+.local/
+.venv/
+__pycache__/
+*.py[cod]
+*.[bB][iI][nN]
+*.[eE][lL][fF]
+*.[wW][aA][dD]
+*.o
+*.a
+*.so
+*.map
+*.log
+*.z
+/zip2006.exe
+/zip2006.zip

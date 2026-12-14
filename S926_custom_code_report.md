@@ -3675,3 +3675,435 @@ python3 work/v27/send.py --ping     # with the box left running
   not dispatching after all; move payload dispatch into the loader task.
 * `probe=0x0BADxxxx` (top 16 bits `0BAD`, then the size) - payload over
   3200 B; send a smaller image.
+
+## 9.89  Main-menu Doom launcher investigation (2026-12-03)
+
+The goal is a persistent **Doom** option below **USB Control** in the receiver's
+main menu, which should start the already working USB Doom loader. No menu or
+firmware patch has been made yet.
+
+### Safe runtime observations
+
+* `work/v27/menu_pointer_probe28.s` reads only the known global at
+  `0x80A05724`. On the open main menu it reported `A9000000`, so this global
+  UI context pointer is null there and is not the root-menu object. The earlier
+  probe that also dereferenced `+0x11CC` did not complete; do not use that
+  object offset through this global.
+* `work/v27/key_probe28.s` reads (without consuming) the panel queue at
+  `0x80AC281C`; the sample after navigation was `A65400FF` (head 5, class 4,
+  value `00FF`). This ring was unchanged by the tested Up/Down actions, so it
+  is not the IR key path for these remote presses.
+* `work/v27/ir_probe28.s` reads the separate last-IR word at `0x809F9DAC`.
+  Hardware samples were `A740D02F` after Up and `A740708F` after Down. Static
+  code at `0x80402E28` stores that value, then `0x80402E60` and related code
+  process it.
+* `work/v27/menu_caller_probe28.s` reads the resident hook's saved caller
+  address at `0x3C($sp)` and publishes it as `A9xxxxxx`. It returned
+  `A962FC28` after a menu repaint, identifying the rectangle-fill helper path.
+  The follow-up probes `menu_parent_probe28.s` and `menu_outer_probe28.s`
+  returned `A95409B8` and `A9540AD0` on different repaint paths. These are
+  return sites in the generic menu-item painter at
+  `0x805408B8`, at its callers around `0x805409B0` and `0x80540AC8`.
+  Disassembly shows the painter is iterated by `0x80540A10`; that iterator is
+  called from the menu controller at `0x80546740` (`jal` at `0x80546798`)
+  and from another state path at `0x805468D8`. The outer probe's nominal
+  `0x100($sp)` sample overlaps this same call chain rather than exposing the
+  controller's caller, so use a newly verified stack offset before treating it
+  as a deeper frame.
+* Static cross-references show `0x8055EBD8` is the owning event/UI routine;
+  it is called from `0x8051B374`, and calls the menu controller at
+  `0x80546740` on its event-`0x12` branch (`0x8055F61C`). The controller builds
+  a local list widget, runs the remote-input loop through `0x8062AC90`, and
+  commits its action value to `0x80A05054` on the confirm path. The safe global
+  read probe returned `A9000001` after Up. The list navigation helpers at
+  `0x80541008`/`0x805410A0` write small change/direction codes to that global,
+  so it is not the focused-row index.
+
+The callbacks run only after the relevant paint hook fires; a loaded payload
+may continue to show `probe=0x80A85E60` until a menu action causes a repaint.
+
+### Probe failure / recovery
+
+The read-only candidate selection probe `work/v27/menu_focus_probe28.bin`
+attempted to recover the widget pointer from `0x74($sp)` and read its
+`+0x28` field. The receiver stopped answering telemetry after this probe was
+loaded and a repaint was requested. The stack-derived pointer mapping was
+therefore not validated and may be invalid; do not resend this probe or
+dereference that candidate. A subsequent v28 ping timed out. Recover the box
+with a power cycle before any further network diagnostics.
+
+### What the string tables establish
+
+The localized resource table beginning at `0x80A09ED4` contains the generic
+labels `Installation`, `Channel Manager`, `System Setting`, `Parental Control`,
+`Timer Adjust`, `Antenna Setting`, and other built-in labels. The separate
+USB-resource tables beginning at `0x80A0A878`, `0x80A0D28C`, and related
+language copies have `USB Control` at index 0 and `USB Menu` at index 1.
+These are language lookup tables, not the main-menu item/action list. Changing
+one of these label pointers alone would not add a working launcher.
+
+### Next reverse-engineering target
+
+The root menu is now identified in the static image. Its constructor at
+`0x80540BB0` sets the list size to five (four on a conditional firmware
+path), assigns `0x80540AF0` as the row label callback, and reads the
+title “Main Menu” from the active language table at offset `0x384`.
+The callback jump table at `0x808F4858` maps rows 0–4 to Installation,
+Channel Manager, System Setting, USB Control, and Additional Function.
+USB Control is zero-based row 3 and uses language offset `0x9A4`.
+The active language table pointer is initialized at `0x8059DC80`.
+
+On confirm (event `0x19`), the controller at `0x80546870` reads the
+selected row from `0x38($sp)`, corresponding to widget offset `0x28`.
+The common dispatch call is at `0x805468B0` and targets `0x80546698`.
+Inserting Doom after USB Control requires updating the label callback,
+list size and dispatch together, preserving Additional Function on the
+five-row path. Check row geometry before changing the count.
+
+Continue from `0x8055EBD8` and `0x80546740` to identify the root-menu item
+source and action dispatch for USB Control. Avoid more stack-derived pointer
+reads until the callback frame mapping is independently validated. The
+receiver recovered after power cycling; a fresh v28 ping returned stage 5,
+`loaded=0`, `probe=0`, so the unsafe runtime probe is no longer resident.
+handler, then add one list item and one action that starts the USB Doom loader
+after the receiver has mounted the USB filesystem. The current network payload
+hook is not itself a persistent menu-registration mechanism.
+
+## USB keyboard investigation
+
+The v2.35 application contains a generic HID driver. The string
+`uhidev` at `0x80916294` is passed to the registration routine
+`0x80443908` by `0x804532F0`, together with a driver descriptor at
+`0x809FFABC`. Code at `0x80453328` references `hiddev` and calls
+`0x80459948` with `0x00010004` (Generic Desktop / Joystick usage).
+This suggests a joystick-specific consumer and does not establish a
+keyboard consumer. No `ukbd` symbol string was found in the raw image.
+The stock menu did not respond to the user's keyboard.
+
+Trace the registered HID driver's attach and interrupt callbacks to
+identify where a Keyboard usage (`0x00010006`) can be observed. Confirm
+an actual report on hardware before designing DoomGeneric key mapping.
+
+The driver table points to `0x80452C2C` for matching,
+`0x80452CA8` for attach, and `0x8045316C` for the probable detach
+callback. The matcher returns priority 2 for interface class 3 (HID),
+without requiring a joystick usage. The attach path at `0x80453048`
+iterates report IDs and checks for input, output, and feature reports.
+It tries to bind a child through `0x80443F64`; only a successful bind
+stores the child in the per-report table at offset `0x40` of the parent
+state. The generic HID registration routine is referenced indirectly by
+the entry at `0x809FF53C`. This points to a keyboard child driver as the
+place to extend support, pending confirmation of the interrupt callback
+and the child's open/close contract.
+
+The joystick attach callback at `0x804533A4` initializes its HID child
+state with the parent pointer at `+0x04`, report ID at `+0x08`, and
+report callback `0x80453844` at `+0x10`. That callback treats its first
+argument as child state and its second as report data. The descriptor
+getter at `0x80453234` returns the parent descriptor pointer and length
+from offsets `+0x34` and `+0x38`. Joystick detach at `0x80453764`
+calls `0x80453248` when the child's open flag at `+0x09` is set.
+That close path decrements a shared parent count at `+0x44` and
+releases resources only for the final open child. The corresponding
+open routine and report length argument still need confirmation.
+
+The HID parent already enumerates the endpoints needed for a keyboard.
+At `0x80452D44` it gets each interface endpoint descriptor through
+`0x80446270`. It checks the IN direction and interrupt transfer type,
+stores the endpoint address at parent `+0x10`, and reads its maximum
+packet size from descriptor bytes 4 and 5. Parent `+0x08` holds the
+interface handle. These fields provide a route to a keyboard reader
+even if the generic HID open entry cannot be recovered.
+
+The USB stack's transfer primitives are visible in an existing bulk
+caller near `0x80453E68`: open pipe `0x80445894`, allocate transfer
+`0x80445F54`, configure transfer `0x804458BC`, and submit
+`0x80445BCC`. That example establishes the shared transfer setup,
+not periodic interrupt polling. The transfer setup stores the callback
+at transfer `+0x24` and clears `+0x14` before submission. Trace
+completion and resubmission before using these primitives in a keyboard
+probe. The joystick report consumer remains identified, but the
+generic HID open entry and report dispatch length are unconfirmed.
+
+The USB hub setup at `0x80444518` uses the same interrupt pipe
+constructor as the notification endpoint at `0x80454C80`. The
+constructor at `0x804460C4` takes the interface, endpoint address,
+buffer, length, completion callback, callback context, polling
+interval, transfer flags, and output pipe pointer in that order.
+It allocates one transfer and stores it at pipe offset `0x24`.
+The notification setup then enables the pipe through `0x80445E94`,
+which marks and submits that transfer. Existing completion callbacks
+receive the transfer, private context, and USB status in the first
+three arguments. The transfer status getter near `0x80446208`
+reads the completed byte count from transfer offset `0x14`
+and transfer status from `+0x20`. Both interrupt examples call
+`0x80446BE4` on an error path.
+
+Hardware confirmed R5 via `[USBProbeR5Init:245]` and `:262`.
+A flash drive triggers HDMI “USB Ready” but neither the drive nor the
+keyboard produces the R5 enumeration marker at the hub call site
+`0x80445008`. This rules out that site as a confirmed observation point
+for this receiver's physical port. It does not establish that the
+keyboard failed enumeration.
+
+The “USB Ready” renderer is `0x805B9600`, with event `0x102` selecting
+language table offset `0x9B8` on the branch at `0x805B963C`.
+Use that event as a positive control, then trace the storage event
+producer toward the active host path. The new-device routine
+`0x80447F04` also has a separate stock caller at `0x80446DC0`,
+which R5 does not instrument.
+
+R6 was confirmed on hardware by `[USBProbeR6Init:245]`. The flash
+drive and keyboard produced no R6 trace. The application event receive
+wrapper at `0x8051CBD0` copies the four queue words to its callers.
+The event consumer at `0x8062B158` handles raw event `0x102` before
+the UI call sites patched in R6. It can suppress the event or translate
+it to `0x00800004` or `0x00800006`. A raw event trace belongs before
+that branch, rather than at the R6 notification sites. This is a
+storage control point. Keyboard detection still requires a trace
+upstream of storage class filtering.
+
+### Resume with the existing R7 image
+
+The last supplied UART capture showed R6. The repository already has an
+8 MiB direct SPI image, `W25Q64FV_az_america_s926_KEYBOARD_PROBE_R7.bin`.
+The R7 patch instruments the raw event receive call at `0x8062ACF8`,
+both known new-device call sites, and the generic HID attach path.
+Several trace messages still carry earlier revision numbers. Use
+`USBProbeR7Init` in the boot log to identify the image.
+
+Capture UART from boot with the USB ports empty. After startup, insert a
+known working flash drive and wait for HDMI “USB Ready.” Look for the
+raw event line, especially event `00000102`, and any enumeration lines.
+Remove the drive and connect the keyboard to the same port. Record any
+enumeration and HID attach lines before and after a key press.
+
+A raw event from the flash drive validates the application event hook.
+An enumeration line from the drive validates the upstream hook for that
+port. Keyboard enumeration without a HID attach narrows the investigation
+to configuration and interface matching. HID attach moves it to opening
+the interrupt pipe and observing reports. If the drive shows HDMI “USB
+Ready” without either trace, the observation points still need validation.
+
+### R8 HDMI readout
+
+R8 displays `USB R8 P:00 E:0000 S:0000` and
+`H:0000 R:0000 Q:0000`. The hexadecimal fields show the last
+enumeration port, enumeration calls, storage notifications, HID attach
+calls, successful eight-byte reports, and last raw event of at least
+`0x100`, respectively. The hooks keep these values in RAM. The stock
+OSD paint path draws the band when its renderer is ready. Open a menu
+to trigger a repaint if the band disappears with the channel banner.
+
+Compare the baseline with a flash drive after “USB Ready,” then remove
+it and connect the keyboard to the same port. Record the counters
+after connection and after pressing and releasing a key.
+
+### R9 keyboard attach and transfer diagnostics
+
+In `probe_r8.txt`, the flash drive produced `E:0003 S:0001 H:0000
+R:0000`. After switching to the keyboard, the counters read `E:0004
+S:0002 H:0001 R:0000`. That confirms entry into the HID attach hook
+with the keyboard connected. The storage counter includes removal.
+
+R9 retains `E`, `S`, `H`, and `R` and adds these hexadecimal fields.
+
+| Field | Meaning |
+|---|---|
+| A | Stock HID attach return value, low byte |
+| I | Interface class, subclass, and protocol |
+| EP | Matched interrupt endpoint address and packet size, low byte of each |
+| O | Open interrupt pipe return value, low byte |
+| N | Enable interrupt pipe return value, low byte |
+| C | Completion callback count, including errors and short reports |
+| X | Last completion status and actual length, low byte of each |
+
+An all-F result is the initial value before the step is recorded.
+Cold boot with the keyboard disconnected, open a menu to see the
+baseline, then connect the keyboard and capture the overlay again after
+pressing and releasing a key. For a standard boot keyboard, expect
+`I:030101`. The current probe requires an eight-byte interrupt endpoint.
+
+### R10 active configuration
+
+The R9 hardware result was `A:00 I:030102 EP:FFFF O:FF N:FF
+C:0000 X:FFFF R:0000`. The attached interface declares boot mouse
+protocol. The probe's boot keyboard filter therefore stopped before
+opening a pipe.
+
+R10 uses the stock interface lookup at `0x804462BC` on the USB device
+pointer retained by HID attach. The HDMI overlay shows the total active
+interface count and up to eight rows. Each row gives the USB interface
+number, class/subclass/protocol, and the first interrupt IN endpoint
+address and low byte of its maximum packet size. `IN:0000` means no
+matching endpoint was found. R10 inventories the active interfaces
+without opening pipes on sibling interfaces. The existing attach and
+transfer results remain on the first three lines.
+
+### NETLOADER28 baseline after the R10 hang
+
+R10 hung on USB insertion. After restoring NETLOADER28, the user received
+v28 telemetry with the keyboard attached. The ping confirms the network
+task is alive. It supplies no HID device handle or interface information.
+
+The stock enumeration routine stores a device pointer in a bus address
+table at `bus + 0x34 + 4 * address` (`0x804480F0–0x8044810C`).
+The interface lookup at `0x804462BC` expects that device pointer, reads
+the active configuration at device offset `0x54`, and indexes interface
+records of size `0x20` through device offset `0x3C`. A network snapshot
+still needs a confirmed root for the active bus. Do not reuse a handle
+from the R10 image or assume the controller's runtime object is at a
+fixed address.
+
+A host descriptor dump from the same keyboard can independently answer
+whether it advertises a boot keyboard interface as well as a boot mouse
+interface. It cannot establish which interfaces the S926 configured.
+
+The host dump identifies the Genius wireless receiver as `0458:6001`.
+Its active configuration exposes the following interfaces at full speed.
+
+| Interface | Class/subclass/protocol | Interrupt IN | Maximum packet | Interval |
+|---|---|---|---|---|
+| 0 | 03/01/02 | 82 | 64 bytes | 10 ms |
+| 1 | 03/01/01 | 83 | 64 bytes | 10 ms |
+| 2 | 03/01/01 | 81 | 64 bytes | 10 ms |
+
+R9's eight-byte endpoint requirement rules out both keyboard endpoints
+even if their attach path is reached. A follow-up must separate the
+64-byte endpoint maximum from the actual report length. The host dump
+does not include report descriptor bytes. Linux exposes those bytes as
+`report_descriptor` in each corresponding HID device directory under
+`/sys/bus/hid/devices`. Its resolved path identifies the USB interface.
+
+The Linux descriptor capture in `out_usb` identifies interface 2
+(`1-2:1.2`, endpoint `0x81`) as the ordinary keyboard. It has a
+Generic Desktop Keyboard collection and no report ID. Its input
+report is eight bytes in report protocol: modifier bits, one
+reserved byte, and six HID keyboard usage slots. Its output report
+contains five LED bits and three padding bits. Interface 1 carries
+system controls (ID 6), consumer controls (ID 3), and vendor reports
+(IDs 5 and 2). Interface 0 is the mouse (ID 1).
+
+For the Genius receiver, focus report capture on interface 2. Size
+the interrupt buffer for the endpoint maximum of 64 bytes and use
+the actual transfer length when decoding. The descriptor describes
+an eight-byte input report without switching protocols. Linux's
+capture identifies the report layout but does not establish that
+the S926 attached interface 2 or received reports from it.
+
+R11 removes the R10 sibling interface walk. The HDMI field `IF` is
+a bitmask of interface numbers observed in successful HID attaches.
+`01` means interface 0 was seen. Bit `04` marks interface 2.
+R11 attempts an interrupt transfer only on interface 2 with protocol
+`03/01/01`, endpoint `0x81`, and a 64-byte maximum packet size.
+It leaves the current protocol in place and records completed
+eight-byte reports. `LAST KEY` shows the last nonzero usage from
+the first key slot. This is a direct SPI diagnostic image.
+
+R11 hardware readings before and after insertion changed from
+`E:0002 H:0000 IF:00` to `E:0003 H:0001 IF:01 A:00 I:030102`.
+Only the mouse reached HID attach. R12 wraps the stock matcher pointer
+at `0x809FFABC` and returns the original match priority unchanged.
+The new line shows total matcher calls (`M`), offered interface
+bits (`OF`), positive match bits (`OK`), and the low byte of the
+most recent enumeration return (`ER`). The existing `IF` mask
+still identifies successful attaches. In these masks, bit `04`
+identifies the keyboard interface.
+
+The R12 capture in `probe_r12.txt` shows successful enumeration
+and `OF:07 OK:01 IF:01` after insertion. All three interfaces reach
+the HID matcher. Only interface 0 matches and attaches. R13 adds the
+most recent sample per interface with the attach argument word at
+`+0x30` (`F`), descriptor class/subclass/protocol (`D`), and the low
+byte of the stock match priority (`P`). All-F fields indicate no
+sample yet. The branch at `0x80452C44` returns zero for nonzero
+`F` before the class check. R13 observes that decision without
+changing it.
+
+R13 hardware reported `F:875F6B58 P:00` in the last sample for each
+interface, alongside `OK:01 IF:01`. Interface 0 had a positive match
+earlier. R14 retains the first eight matcher samples that have interface
+descriptors and shows them in call order. The sequence starts at boot
+and no newer sample overwrites an earlier one. Boot with the USB ports
+empty and insert only the Genius receiver to keep the trace focused.
+
+R14 showed interface 0 matching with zero context and priority 2.
+The next three samples (interfaces 0, 1, and 2) shared context
+`875F6B18` and had priority zero. The stock HID attach writes
+`sp + 0x10` into shared attach arguments `+0x30` at `0x804530D0`
+in the delay slot of the child attach call. It clears that word at
+`0x80453108` on success. The failure branch at `0x804530D8` skips
+the clear, and final child disposal at `0x80453124` does not clear it.
+This accounts for a stack pointer surviving into the sibling match
+calls. R15 saves the incoming word and restores it when stock HID
+attach returns. It preserves the marker during the nested search and
+the original decision logic in all matcher calls.
+
+R15 hardware confirmed all three HID attaches (`OK:07 IF:07`).
+The keyboard pipe opened (`EP:8140 O:00`), but enable returned
+`N:12` before any completion. The submitter follows the transfer's
+`+0x0C` pointer to a buffer descriptor and checks its first three
+words at `0x80445C98–0x80445CC8`. R16 provides a persistent descriptor
+with a linear data pointer and zero alternate and segment pointers,
+matching the stock interrupt notification call. The receive buffer
+remains 64 bytes.
+
+The separate R16 and NETLOADER28 images both use the stock paint hook
+at `0x8051F770` and overlapping diagnostic space starting near
+`0x80A67724`. To retrieve these values with `send.py`, a combined
+image needs a shared paint path and nonoverlapping layout. A fixed
+USB counters record could then be read by the network status handler.
+
+R16 hardware enabled the interrupt pipe and received three successful
+eight-byte reports (`N:00 C:0003 X:0008 R:0003`). Usage `04` confirmed
+the A key. R17 compares key membership across consecutive valid reports
+and tracks modifiers separately. An unchanged report does not generate
+another transition. Error usages 1 through 3 preserve the prior state.
+Detach emits releases for held keys. The HDMI line shows counts
+`DN` and `UP`, plus `EV` with bit `0x100` set on press and the HID
+usage in the low byte. This build observes transitions before wiring
+them into Doom's input path.
+
+## Doom display timing
+
+The working 640×400 build reported about 18 FPS. The 320×200 copy
+reported 21.7–22.2 FPS. The profiling build at 640×400 showed
+5–6 ms for the framebuffer copy, 37–49 ms for the firmware commit,
+and 9–11 ms elsewhere. Skipping the stock commit only displayed an
+initial screen on hardware.
+
+The internal timing firmware wraps the stock surface lock call at
+`0x8046FE74` and the display submission call at `0x8047001C`.
+The matching ELF reports the last call's elapsed time as `L` and
+`S`, using the same CP0 clock conversion as the FPS overlay. A
+zero reading may mean the call site was skipped or elapsed time
+was below 1 ms. `P` remains the mean time for the entire commit.
+The counters cover those two call sites on the selected commit
+path. Other branches and work are included only in `P`.
+
+The first hardware timing run showed `P` at 37–39 ms and `S` at 0.
+The second timing image also measures the alternate call at
+`0x8046FF24` to `0x8046F5A0`. That path can call into the
+display driver before the original measured call is reached.
+Both submission wrappers publish to the same `S` word, so the
+same timing ELF can be used with either firmware image.
+
+R2 hardware showed `P` at 38–40 ms and both `L` and `S` at 0.
+R3 moves the probes to the separate branch reached from `0x8046FE6C`.
+The existing ELF now displays time inside the call at `0x80470060`
+as `L` (display preparation), and time inside the call at
+`0x80470088` as `S` (display driver update). These meanings apply
+to R3 only. The frame still goes through the stock commit.
+
+R3 hardware isolated the delay. Copy `C` was 5–6 ms, full commit
+`P` was 38–40 ms, and other work `O` was 9–11 ms per frame.
+Preparation `L` was 38–40 ms and driver update `S` was 0.
+The matching `L` and `P` readings place nearly all observed commit
+time in `0x8046F6C8`. The zero for `S` can mean a skipped call or
+less than 1 ms of work. The next profiling points are the calls
+at `0x8046F858` and `0x8046F9A8`, which enter graphics routines
+`0x803E69D8` and `0x803E66A8`. Timing those routines and their waits
+would distinguish a fixed synchronization delay from work that
+scales with the number of pixels. The direct scanout experiment
+showed only an initial screen, so retain the stock commit while
+measuring. The 320×200 build remains the measured speed improvement.

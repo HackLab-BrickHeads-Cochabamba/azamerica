@@ -1,0 +1,428 @@
+% ===========================================================================
+%  05 · El port de Doom
+% ===========================================================================
+\section{El port de Doom}
+\sectionframe{05}{El port de Doom}{Un motor de 1993, un SoC sin FPU y un firmware que no sabe que existe Doom.}
+
+\begin{frame}{Arquitectura del port}
+\begin{center}
+\begin{tikzpicture}[
+  big/.style={draw=line,fill=white,rounded corners=1.2mm,minimum width=6.1cm,minimum height=0.92cm,align=center,inner sep=2mm,font=\fontsize{7.6}{9.4}\selectfont},
+  side/.style={draw=line,fill=accent!4,rounded corners=1.2mm,minimum width=3.15cm,minimum height=2.25cm,align=left,inner sep=1.9mm,font=\fontsize{6.8}{8.4}\selectfont},
+  arr/.style={-{Stealth[length=1.9mm]},line width=0.65pt,accent!65}
+]
+\node[big] (engine) at (0,1.55) {\textbf{DoomGeneric} \;·\; motor upstream\\[-1pt]
+  {\footnotesize C, 320$\times$200, RGBA8888, sin syscalls}};
+\node[big] (plat) at (0,0.35) {\textbf{\file{s926\_platform.c}} \;·\; adaptador\\[-1pt]
+  {\footnotesize superficies, presentación, ticks, input}};
+\node[big] (rt) at (0,-0.85) {\textbf{\file{s926\_runtime.c}} \;·\; runtime\\[-1pt]
+  {\footnotesize heap, IWAD, entrada, tarea eCos}};
+
+\node[side] (loader) at (-5.0,-0.35) {\textbf{Loader}\\[1pt]
+  netloader UDP\\ o ELF desde USB};
+\node[side] (fw) at (5.0,-0.35) {\textbf{Firmware stock}\\[1pt]
+  \texttt{malloc}, \texttt{fopen}\\ \texttt{fread}, OSD, IR, HID};
+
+\node[draw=accent2,fill=accent2!5,rounded corners=1mm,minimum width=3.1cm,minimum height=0.9cm,align=center,font=\fontsize{6.8}{8.4}\selectfont] (wad) at (-5.0,-2.25)
+  {\textbf{DOOM.WAD}\\11{,}16 MB en AppPool};
+\node[draw=accent2,fill=accent2!5,rounded corners=1mm,minimum width=3.1cm,minimum height=0.9cm,align=center,font=\fontsize{6.8}{8.4}\selectfont] (osd) at (5.0,-2.25)
+  {\textbf{OSD 720$\times$576}\\plano \texttt{+0x5C}};
+
+\draw[arr] (engine) -- (plat);
+\draw[arr] (plat) -- (rt);
+\draw[arr,<->] (plat.east) -- (fw.west);
+\draw[arr,<->] (rt.west) -- (loader.east);
+\draw[arr] (loader.south) -- (wad.north);
+\draw[arr] (osd.north) -- (fw.south);
+\end{tikzpicture}
+\end{center}
+\vspace{0.05cm}
+\begin{keybox}
+{\footnotesize\bfseries El motor es portable; el firmware presta cinco servicios.} El resto es adaptar datos, píxeles y tiempo.
+\end{keybox}
+\src{Reporte §9.79–9.88 y \file{work/doomgeneric}.}
+\end{frame}
+
+\begin{frame}[fragile]{DoomGeneric, sin sistema operativo}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.50\textwidth}
+\kicker{Un ELF estático de MIPS32 LE}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1.4pt}
+\item Dos segmentos \texttt{PT\_LOAD}; $\approx$638 KiB de carga más \texttt{.bss}.
+\item Sin intérprete, sin syscalls, sin libc del sistema.
+\item \texttt{GFX\_RGBA8888} y frame de 320$\times$200.
+\item Rebase a \addr{0x86DF0000} / \addr{0x86E90000}, alineado a 64 KiB.
+\item Las relocaciones MIPS se aplican al cargar.
+\end{itemize}
+\vspace{2mm}
+\begin{tealbox}
+{\footnotesize En el emulador anfitrión, E1M1 corrió 12 frames desde \addr{0x02000000}: 256.000 píxeles, checksum \texttt{32bbae71}.}
+\end{tealbox}
+\end{column}
+\begin{column}{0.47\textwidth}
+\kicker{El contrato de plataforma}
+\begin{lstlisting}
+struct s926_doom_platform {
+  volatile uint32_t *(*surface)(void);
+  void  (*present)(void);
+  uint32_t (*ticks_ms)(void);
+  void  (*sleep_ms)(uint32_t);
+  uint32_t (*ir_word)(void);
+};
+
+s926_doom_bind(&platform);
+\end{lstlisting}
+\vspace{2mm}
+{\footnotesize No hay \texttt{/dev/fb}, ni \texttt{open}, ni \texttt{mmap}. Hay cinco punteros a función y un buffer de 720$\times$576.}
+\end{column}
+\end{columns}
+\vspace{0.12cm}
+\begin{keybox}
+{\small\bfseries El motor no cambia; cambia el mundo que hay debajo.} Esa fue la decisión que hizo viable el port en días, no en meses.
+\end{keybox}
+\src{Reporte, «DoomGeneric on the S926», y \file{s926\_platform.h}.}
+\end{frame}
+
+\begin{frame}[fragile]{Los datos: el WAD no se lee desde el motor}
+\vspace{0.1cm}
+\begin{center}
+\begin{tikzpicture}[
+  s/.style={draw=line,fill=white,rounded corners=1mm,minimum width=2.00cm,minimum height=1.02cm,align=center,inner sep=1.5mm,font=\fontsize{6.8}{8.2}\selectfont},
+  arr/.style={-{Stealth[length=1.8mm]},line width=0.6pt,accent!65}
+]
+\node[s] (usb) at (0,0) {USB\\\texttt{DOOM.WAD}};
+\node[s] (cwd) at (2.50,0) {cwd del\\menú USB};
+\node[s] (open) at (5.00,0) {\texttt{fopen}\\ + \texttt{fread}};
+\node[s] (mem) at (7.50,0) {\texttt{malloc}\\ \addr{0xAA4920}};
+\node[s] (wad) at (10.00,0) {IWAD\\verificado};
+\node[s] (eng) at (12.50,0) {motor\\lo recibe};
+\foreach \a/\b in {usb/cwd,cwd/open,open/mem,mem/wad,wad/eng} {
+  \draw[arr] (\a.east) -- (\b.west);
+}
+\node[font=\fontsize{6.2}{7.4}\selectfont,text=muted,anchor=north] at (7.50,-0.62) {44 MB \texttt{AppPool}};
+\node[font=\fontsize{6.2}{7.4}\selectfont,text=muted,anchor=north] at (10.00,-0.62) {\texttt{0xAA4920} = 11.159.840 B};
+\end{tikzpicture}
+\end{center}
+\vspace{0.22cm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.53\textwidth}
+\begin{itemize}\setlength{\itemsep}{1.2pt}
+\item El path que funciona es relativo: \texttt{DOOM.WAD}. No \texttt{/udska1/DOOM.WAD}.
+\item La lectura se hace en bloques de \texttt{0x400} bytes y se verifica el contenido.
+\item El motor recibe \texttt{(nombre, puntero, longitud)}; no vuelve a tocar el sistema de ficheros.
+\end{itemize}
+\end{column}
+\begin{column}{0.44\textwidth}
+\begin{lstlisting}
+int s926_doom_bind_iwad(
+    const char *name,
+    const void *bytes,
+    size_t length);
+\end{lstlisting}
+\vspace{1.5mm}
+{\footnotesize El WAD vive en \addr{0x86342510}. El motor reserva además 16 MB de heap propio.}
+\end{column}
+\end{columns}
+\vspace{0.1cm}
+\begin{keybox}
+{\small\bfseries Separación de responsabilidades:} el firmware lee el USB; el motor solo consume memoria.
+\end{keybox}
+\src{Reporte §9.73–9.75 y \file{usb\_doom\_loader.c}.}
+\end{frame}
+
+\begin{frame}[fragile]{Los píxeles: encontrar el plano escaneado}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.49\textwidth}
+\kicker{El objeto de superficie}
+{\fontsize{7.8}{9.4}\selectfont
+\renewcommand{\arraystretch}{1.22}
+\begin{tabular}{@{}l@{\hspace{4mm}}l@{\hspace{4mm}}l@{}}
+\toprule
+Off & Campo & Valor típico \\
+\midrule
+\texttt{+0x4C} & ancho & 720 \\
+\texttt{+0x4E} & alto & 576 \\
+\texttt{+0x50} & formato & 3 \\
+\texttt{+0x5C} & plano escaneado & \addr{0xA71E1440} \\
+\texttt{+0x60} & base CPU & 0 (a menudo) \\
+\texttt{+0x8C} & clase & 9 \\
+\bottomrule
+\end{tabular}}
+\vspace{2mm}
+{\footnotesize Tres buffers de 32 bpp separados \texttt{0x195040} bytes: \texttt{0x195000} de píxeles + cabecera.}
+\end{column}
+\begin{column}{0.48\textwidth}
+\kicker{El formato}
+\begin{itemize}\setlength{\itemsep}{1.2pt}
+\item 720$\times$576, \textbf{BGRA}: palabra \texttt{A<<24|R<<16|G<<8|B}.
+\item \emph{Pitch} = 2880 bytes (720$\times$4).
+\item El TV escanea \texttt{+0x5C}; DRAWLIVES7 lo probó pintando rojo.
+\item \texttt{+0x60} no es el framebuffer: es la base de la clase software, que esta app no usa.
+\end{itemize}
+\vspace{2mm}
+\begin{keybox}
+{\footnotesize El primer FBPROBE leyó \texttt{+0x60 = 0} y concluyó «no hay framebuffer». Era verdad a medias: el plano estaba en \texttt{+0x5C}.}
+\end{keybox}
+\end{column}
+\end{columns}
+\vspace{0.1cm}
+\begin{lstlisting}
+# pintar la rejilla de paleta en el plano escaneado
+pitch = 720 * 4
+surface[(y * 720) + x] = (0xFF << 24) | (r << 16) | (g << 8) | b
+\end{lstlisting}
+\src{Reporte §9.15–9.19 y §9.76.}
+\end{frame}
+
+\begin{frame}{Presentar: 720×576 a 22 FPS}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.54\textwidth}
+\kicker{El frame, paso a paso}
+\begin{enumerate}\setlength{\itemsep}{1.4pt}
+\item \texttt{DG\_DrawFrame} toma la superficie actual.
+\item Copia 320$\times$200 y escala 2$\times$ (640$\times$400) o 2{,}25$\times$ (720$\times$576).
+\item Escribe BGRA en el plano \texttt{+0x5C}.
+\item Llama a \texttt{present()}: el commit del OSD del firmware.
+\end{enumerate}
+\vspace{0.12cm}
+\kicker{Tiempos medidos}
+\begin{tikzpicture}[x=0.115cm,y=1cm]
+  \draw[line] (0,0.15) -- (0,-2.05);
+  \fill[accent2!80] (0,0) rectangle (6,0.34);
+  \node[anchor=south west,font=\fontsize{6.8}{8}\selectfont] at (0,0.38) {copia: 5–6\,ms};
+  \fill[accent!80] (0,-0.7) rectangle (49,-0.36);
+  \node[anchor=south west,font=\fontsize{6.8}{8}\selectfont] at (0,-0.32) {commit: 37–49\,ms};
+  \fill[muted!80] (0,-1.4) rectangle (11,-1.06);
+  \node[anchor=south west,font=\fontsize{6.8}{8}\selectfont] at (0,-1.02) {otro: 9–11\,ms};
+  \draw[line] (0,-2.0) -- (52,-2.0);
+  \foreach \v in {0,10,20,30,40,50} {
+    \draw[line] (\v,-2.0) -- (\v,-2.1);
+    \node[font=\fontsize{6.2}{7}\selectfont,text=muted,anchor=north] at (\v,-2.12) {\v};
+  }
+  \node[font=\fontsize{6.2}{7}\selectfont,text=muted,anchor=north] at (26,-2.45) {ms por frame};
+\end{tikzpicture}
+\end{column}
+\begin{column}{0.43\textwidth}
+\begin{darkbox}
+{\fontsize{26}{28}\selectfont\bfseries\color{paper}22{,}2}\\[-2pt]
+{\fontsize{8}{10}\selectfont\color{paper!65}FPS con imagen 320$\times$200}
+\end{darkbox}
+\vspace{0.9mm}
+\begin{darkbox}
+{\fontsize{26}{28}\selectfont\bfseries\color{paper}18}\\[-2pt]
+{\fontsize{8}{10}\selectfont\color{paper!65}FPS con imagen 640$\times$400}
+\end{darkbox}
+\vspace{0.9mm}
+\begin{keybox}
+{\footnotesize El cuello no es el renderer: es el \emph{commit} del OSD, concentrado en \addr{0x8046F6C8}. El scanout directo solo mostró la pantalla inicial.}
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Reporte, «Doom display timing».}
+\vspace{-2pt}
+\end{frame}
+
+\begin{frame}[fragile]{Entrada: mando infrarrojo y teclado USB}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.48\textwidth}
+\kicker{IR: una palabra cruda}
+\vspace{2pt}
+{\footnotesize La última palabra IR vive en \addr{0x809F9DAC}. El motor la lee en cada \texttt{DG\_GetKey}.}
+\begin{lstlisting}
+0x408877  ->  LEFT
+0x4008F7  ->  RIGHT
+0x40D02F  ->  UP
+0x40708F  ->  DOWN
+\end{lstlisting}
+\vspace{1.5mm}
+{\footnotesize El mando sigue funcionando; el teclado se suma como segunda fuente.}
+\end{column}
+\begin{column}{0.49\textwidth}
+\kicker{USB HID: el Genius 0458:6001}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item Interfaz 2: \texttt{03/01/01} (teclado de arranque).
+\item Endpoint \texttt{0x81}, informe de 8 bytes.
+\item Modificadores + 6 \emph{usages}; sin report ID.
+\item R16 confirmó reportes reales; R17, transiciones press/release.
+\end{itemize}
+\begin{lstlisting}
+{0x50, LEFT}, {0x4F, RIGHT},
+{0x52, UP},   {0x51, DOWN},
+{0x28, ENTER},{0x29, ESC},
+{0x2C, USE},  {0xE0, FIRE},  // Ctrl
+{0xE1, RUN},  {0xE2, STRAFE} // Shift/Alt
+\end{lstlisting}
+\end{column}
+\end{columns}
+\vspace{0.1cm}
+\begin{keybox}
+{\footnotesize El teclado fue el último periférico en caer: el firmware enumeraba la interfaz de ratón, pero no abría el pipe del teclado. La solución fue una sonda HID, no un driver nuevo.}
+\end{keybox}
+\src{Reporte, «USB keyboard investigation», R9–R17.}
+\end{frame}
+
+\begin{frame}[fragile]{R17: la telemetría que confirmó el teclado}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.38\textwidth}
+\begin{center}
+\includegraphics[height=4.75cm]{../fotos/usb_r17_osd.jpeg}\\[-1pt]
+{\fontsize{6.4}{7.6}\selectfont\color{muted}La telemetría R17, leída directamente en el OSD del receptor.}
+\end{center}
+\end{column}
+\begin{column}{0.59\textwidth}
+\kicker{Qué dice cada línea}
+\begin{lstlisting}
+USB R17 E:0003 H:0003 IF:07
+A:00 I:030101 EP:8140
+KEY:04 DN:0001 UP:0001 EV:004
+M:000C OF:07 OK:07 ER:00
+\end{lstlisting}
+\vspace{1.2mm}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \texttt{IF:2} es la interfaz de teclado \texttt{03/01/01}.
+\item \texttt{EP:8140}: endpoint \texttt{0x81}, informes de 8 bytes.
+\item \texttt{KEY:04} marca la tecla; \texttt{DN}/\texttt{UP}, press y release.
+\item \texttt{EV:004}: cuatro transiciones observadas en una prueba.
+\end{itemize}
+\vspace{1mm}
+\begin{keybox}
+{\footnotesize El firmware enumeraba la interfaz de ratón, pero no abría el pipe del teclado. La solución fue una sonda HID, no un driver nuevo.}
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Reporte, «USB keyboard investigation», R16–R17.}
+\end{frame}
+
+\begin{frame}[fragile]{Cargar sin reflashear: el netloader residente}
+\vspace{0.1cm}
+\begin{center}
+\begin{tikzpicture}[
+  b/.style={draw=line,fill=white,rounded corners=1mm,minimum width=2.6cm,minimum height=0.86cm,align=center,inner sep=1.4mm,font=\fontsize{6.8}{8.2}\selectfont},
+  arr/.style={-{Stealth[length=1.8mm]},line width=0.6pt,accent!65}
+]
+\node[b] (hook) at (0,0.82) {hook de pintura\\\addr{0x8051F770}};
+\node[b] (load) at (2.95,0.82) {tarea loader\\UDP \texttt{20001}};
+\node[b] (crc)  at (5.9,0.82) {reensambla\\+ CRC32};
+\node[b] (cave) at (8.85,0.82) {copia a cave\\3200 B};
+\node[b] (run)  at (11.8,0.82) {\texttt{jalr}\\payload};
+\foreach \a/\b in {hook/load,load/crc,crc/cave,cave/run} \draw[arr] (\a.east) -- (\b.west);
+
+\node[b,fill=accent2!5] (tel) at (5.9,-0.62) {telemetría NLR1\\a \texttt{192.168.1.1:20002}};
+\draw[arr,dashed] (crc.south) -- (tel.north);
+\end{tikzpicture}
+\end{center}
+\vspace{0.10cm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.51\textwidth}
+\kicker{Protocolo deliberadamente simple}
+\begin{lstlisting}
+magic 'NPY1' | session u32 | seq u16
+nchunks u16 | len u16 | pad u16
+payload_size u32 | crc32 u32 | data
+\end{lstlisting}
+{\footnotesize Un datagrama por trozo; el CRC se verifica antes de ejecutar.}
+\end{column}
+\begin{column}{0.46\textwidth}
+\begin{itemize}\setlength{\itemsep}{0.8pt}
+\item El loader vive en el cave y se ejecuta cada frame.
+\item El payload nunca se pisa mientras corre.
+\item Sin red, el mismo slot admite un \texttt{PAYLOAD.BIN} por USB.
+\item Un power cycle recupera la caja: el loader sigue en flash.
+\end{itemize}
+\end{column}
+\end{columns}
+\vspace{0.08cm}
+\begin{keybox}
+{\footnotesize\bfseries Un flash, infinitas iteraciones.} Del zócalo al UDP: el ciclo de desarrollo cambió por completo.
+\end{keybox}
+\src{Reporte §9.79–9.88 y \file{context\_network.md}.}
+\end{frame}
+
+\begin{frame}{v28: cargar un ELF desde USB}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.54\textwidth}
+\kicker{El loader deja de ser un payload}
+\vspace{2pt}
+\begin{enumerate}\setlength{\itemsep}{1.3pt}
+\item Lee \texttt{DOOM.ELF} del root USB.
+\item Valida ELF32/MIPS y sus \texttt{PT\_LOAD}.
+\item Reserva memoria alineada en \texttt{AppPool}.
+\item Aplica las relocaciones MIPS emitidas.
+\item Hace flush de D/I-cache.
+\item Crea una tarea eCos y llama a la entrada con el WAD y la tabla de servicios.
+\end{enumerate}
+\vspace{1.2mm}
+{\footnotesize El callback mide \textbf{3.020 B} y cabe en el slot de \textbf{4.448 B}.}
+\end{column}
+\begin{column}{0.44\textwidth}
+\begin{card}
+\kicker{Parámetros}
+\vspace{2pt}
+{\fontsize{7.6}{9.2}\selectfont
+\begin{tabular}{@{}l@{\hspace{4mm}}l@{}}
+\toprule
+ELF máximo & 2 MB \\
+Heap de Doom & 16 MB \\
+Base de carga & \addr{0x86E90000} \\
+Slot de red & 4.448 B \\
+Probe de entrada & \texttt{0xAA0Axxxx} \\
+\bottomrule
+\end{tabular}}
+\end{card}
+\vspace{0.8mm}
+\begin{keybox}
+{\footnotesize La prueba offline cargó un ELF de 656.316 B, lo relocalizó de \addr{0x86DF0000} a \addr{0x86E90000} y llegó a la entrada de Doom.}
+\end{keybox}
+\end{column}
+\end{columns}
+\vspace{0.1cm}
+\begin{keybox}
+{\footnotesize\bfseries El port deja de ser un payload de 3 KB:} ahora es un programa entero, con heap y tarea.
+\end{keybox}
+\src{Reporte §9.79–9.88 y \file{usb\_doom\_loader.c}.}
+\end{frame}
+
+\begin{frame}{Menú: Doom (y Wikipedia) en el firmware}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.45\textwidth}
+\kicker{El menú raíz}
+{\fontsize{7.6}{9.2}\selectfont
+\renewcommand{\arraystretch}{1.18}
+\begin{tabular}{@{}c@{\hspace{3mm}}l@{}}
+\toprule
+0 & Installation \\
+1 & Channel Manager \\
+2 & System Setting \\
+3 & USB Control \\
+\rowcolor{accent!8}\textbf{4} & \textbf{Doom} \\
+\rowcolor{accent!8}\textbf{5} & \textbf{Wikipedia} \\
+6 & Additional Function \\
+\bottomrule
+\end{tabular}}
+\vspace{2mm}
+{\footnotesize Constructor en \addr{0x80540BB0}; tabla de acciones en \addr{0x808F4858}; USB Control es la fila 3.}
+\end{column}
+\begin{column}{0.52\textwidth}
+\kicker{Qué se parcheó}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1.1pt}
+\item Copia de etiquetas para las filas nuevas.
+\item \emph{Action dispatch}: lanzar el loader y volver al menú.
+\item Consumo de flechas IR mientras Doom dibuja.
+\item Handoff al loader del slot tras cerrar el menú.
+\item Variante con teclado: \file{DOOM\_MENU\_KEYBOARD}.
+\end{itemize}
+\vspace{2mm}
+\begin{tealbox}
+{\footnotesize El objetivo no era un demo colgado de un hook: era un electrodoméstico que arranca Doom desde su propio menú.}
+\end{tealbox}
+\end{column}
+\end{columns}
+\vspace{0.1cm}
+\begin{keybox}
+{\footnotesize La misma infraestructura sirve para Wikipedia: el menú es el contrato de usuario; el loader es el contrato de sistema.}
+\end{keybox}
+\src{Reporte §9.89 y \file{work/doomgeneric/patch\_menu.py}.}
+\end{frame}

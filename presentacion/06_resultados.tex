@@ -1,0 +1,157 @@
+% ===========================================================================
+%  06 · Resultados y lecciones
+% ===========================================================================
+\section{Resultados y lecciones}
+\sectionframe{06}{Resultados y lecciones}{Doom en el televisor. Y una lista honesta de lo que costó llegar.}
+
+\begin{frame}{Resultados en pantalla}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.235\textwidth}
+\begin{center}
+\includegraphics[height=1.95cm]{../doom.jpeg}\\[-1pt]
+{\fontsize{6.4}{7.5}\selectfont\color{muted}Doom · \textbf{22{,}2 FPS}}
+\end{center}
+\end{column}
+\begin{column}{0.235\textwidth}
+\begin{center}
+\includegraphics[height=1.95cm]{../fotos/doom_map.jpeg}\\[-1pt]
+{\fontsize{6.4}{7.5}\selectfont\color{muted}Automapa · V:24}
+\end{center}
+\end{column}
+\begin{column}{0.235\textwidth}
+\begin{center}
+\includegraphics[height=1.95cm]{../map.jpeg}\\[-1pt]
+{\fontsize{6.4}{7.5}\selectfont\color{muted}Primera persona}
+\end{center}
+\end{column}
+\begin{column}{0.235\textwidth}
+\begin{center}
+\includegraphics[height=1.95cm]{../work/preview_v24.png}\\[-1pt]
+{\fontsize{6.4}{7.5}\selectfont\color{muted}\texttt{TITLEPIC} · 720$\times$576}
+\end{center}
+\end{column}
+\end{columns}
+\vspace{0.16cm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.55\textwidth}
+\begin{itemize}\setlength{\itemsep}{0.8pt}
+\item El motor corre como tarea eCos, con su propio heap de 16 MB.
+\item El WAD se lee del USB una vez y se queda en RAM.
+\item El mando IR y el teclado USB comparten el mismo \texttt{DG\_GetKey}.
+\item El menú del firmware lanza Doom (y Wikipedia) sin reflashear.
+\end{itemize}
+\end{column}
+\begin{column}{0.42\textwidth}
+\begin{darkbox}
+{\fontsize{12.5}{14.5}\selectfont\bfseries\color{paper}\raggedright «Doom corre en un receptor de TV.»\par}
+\vspace{2pt}
+{\fontsize{7.6}{9}\selectfont\color{paper!65}\raggedright No en un emulador, no en una FPGA: en el hardware original, con el firmware original y datos del USB.\par}
+\end{darkbox}
+\end{column}
+\end{columns}
+\src{Fotos del receptor; previews offline del repositorio.}
+\end{frame}
+
+\begin{frame}{Los números}
+\begin{center}
+\begin{tabular}{@{}p{3.7cm}p{3.7cm}p{3.7cm}@{}}
+\stat{22{,}2}{FPS a 320$\times$200} & \stat{11{,}16}{MB de WAD en RAM} & \stat{720$\times$576}{píxeles BGRA} \\[6pt]
+\stat{44}{MB de AppPool} & \stat{16}{MB de heap de Doom} & \stat{8}{MiB de flash SPI} \\
+\end{tabular}
+\end{center}
+\vspace{0.08cm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.55\textwidth}
+\begin{card}
+\kicker{Del prototipo al producto}
+\vspace{2pt}
+{\fontsize{7.6}{9.2}\selectfont
+\begin{tabular}{@{}l@{\hspace{4mm}}l@{}}
+\toprule
+Ejecución propia & \good \\
+Datos (WAD) & \good \\
+Display 720$\times$576 & \good \\
+Input IR + teclado & \good \\
+Menú persistente & \good \\
+Audio PCM & \bad\ pendiente \\
+Linux / HDMI nativo & \bad\ pendiente \\
+\bottomrule
+\end{tabular}}
+\end{card}
+\end{column}
+\begin{column}{0.42\textwidth}
+\begin{keybox}
+{\small\bfseries El logro no es un número aislado:} es una cadena completa de la flash al televisor, con cada eslabón verificado en hardware.
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Reporte §9.75–9.88 y «Doom display timing».}
+\vspace{-2pt}
+\end{frame}
+
+\begin{frame}{Lo que costó: hipótesis que cayeron}
+\leavevmode
+{\fontsize{7.6}{9.2}\selectfont
+\renewcommand{\arraystretch}{1.18}
+\begin{tabular}{@{}p{5.4cm}p{8.7cm}@{}}
+\toprule
+\textbf{Creencia inicial} & \textbf{Lo que era en realidad} \\
+\midrule
+«El payload está cifrado» & LZMA del SDK + transformación de direcciones; recompresión determinista. \\
+«El E030 es la paridad» & La paridad era necesaria, pero el rechazo venía del actualizador USB de la aplicación. \\
+«No hay framebuffer escribible» & Sí lo hay: el TV escanea \texttt{+0x5C}; \texttt{+0x60} era la base de otra clase de superficie. \\
+«Hookear \texttt{fopen} es buen punto de observación» & Todos los hooks en FS colgaban la caja; la ruta segura fue una tarea propia con path relativo. \\
+«\texttt{0x80772BD0} es \texttt{recvfrom}» & Era \texttt{sendto}. \texttt{recvfrom} es \texttt{0x80772D50}; por eso nunca llegaba un datagrama. \\
+«El \texttt{synci} rompe la caché» & Un \texttt{andi} de 16 bits convertía \texttt{0x80C00000} en 0; la operación de caché sobre la dirección 0 era el fallo. \\
+\bottomrule
+\end{tabular}}
+\vspace{0.1cm}
+\begin{keybox}
+{\small\bfseries La lección:} cada hipótesis se convirtió en un experimento barato. Ninguna se defendió más allá de la primera medida en hardware.
+\end{keybox}
+\src{Reporte §9.15–9.88.}
+\end{frame}
+
+\begin{frame}{El método que funcionó}
+\vspace{0.1cm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.49\textwidth}
+\begin{card}
+\iconnum{1}{Un cambio por flasheo}\par
+\vspace{0pt}
+{\footnotesize El delta entre dos imágenes nombra al culpable. Los builds de 7 hooks a la vez se abandonaron pronto.}
+\end{card}
+\vspace{1.2mm}
+\begin{card}
+\iconnum{2}{Telemetría en pantalla}\par
+\vspace{2pt}
+{\footnotesize Una banda de texto en el OSD sustituyó a la UART: se lee en una foto, no hace falta un portátil al lado.}
+\end{card}
+\vspace{0.5mm}
+\begin{card}
+\iconnum{3}{Emular antes de flashear}\par
+\vspace{2pt}
+{\footnotesize Unicorn + Capstone descartan saltos rotos, pilas desbalanceadas y reentradas antes de tocar el chip.}
+\end{card}
+\end{column}
+\begin{column}{0.49\textwidth}
+\begin{card}
+\iconnum{4}{Bisectar el fallo}\par
+\vspace{2pt}
+{\footnotesize v19 separó crear tarea, dibujar y abrir fichero; v21 cambió esperas por un handshake de frames.}
+\end{card}
+\vspace{0.5mm}
+\begin{card}
+\iconnum{5}{Conservar la red de seguridad}\par
+\vspace{2pt}
+{\footnotesize El dump SPI, la imagen original y los hashes de cada artefacto permiten volver atrás.}
+\end{card}
+\vspace{2.3mm}
+\begin{keybox}
+{\footnotesize La ingeniería inversa no es «leer el binario». Es construir un entorno donde cada pregunta se pueda responder con una medida.}
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Síntesis del cuaderno de trabajo del repositorio.}
+\vspace{-3pt}
+\end{frame}

@@ -1,0 +1,70 @@
+import sys, struct, subprocess, re
+sys.path.insert(0, "/home/ale/project/azamerica")
+import s926fw
+
+OUT  = "/home/ale/project/azamerica/AZ_S926_V2.35_openwatch14.bin"
+PAY  = "/home/ale/project/azamerica/s926_openwatch14.bin"
+STOCK_APP = "/home/ale/project/azamerica/work/v235_app.bin"
+LOAD = 0x802B0000
+CAVE = 0x80A68000
+CAVE_END = 0x80A693A4
+PAINT_HOOK = 0x8051F770
+CALLSITE   = 0x8057d0a0
+STREAM_LIMIT = 3267424
+
+_t = subprocess.run(["llvm-objdump", "-t", PAY.replace(".bin", ".o")],
+                    capture_output=True, text=True).stdout
+
+
+def sym(n):
+    return int(re.search(r"([0-9a-f]{8}) (?:l|g)\s+\.text\s+00000000 " + n + r"\n", _t).group(1), 16)
+
+
+pay = open(PAY, "rb").read()
+stock = open(STOCK_APP, "rb").read()
+img = s926fw.Image(OUT)
+app = s926fw.lz_decompress(img.app_stream, "zip2006.exe", "wine")
+print("app", len(app), "stock", len(stock))
+
+
+def u32(buf, addr):
+    return struct.unpack_from("<I", buf, addr - LOAD)[0]
+
+
+def jw(d):
+    return 0x08000000 | ((d >> 2) & 0x03FFFFFF)
+
+
+for hook, name in ((CALLSITE, "_start"), (PAINT_HOOK, "paint_entry")):
+    dest = CAVE + sym(name)
+    w = u32(app, hook)
+    print("hook 0x%08x = %08x (j 0x%08x)" % (hook, w, 0x08000000 | (w & 0x03ffffff)))
+    assert w == jw(dest), "hook word wrong at 0x%08x" % hook
+    assert u32(app, hook + 4) == 0, "delay slot at 0x%08x is not nop" % (hook + 4)
+
+off = CAVE - LOAD
+assert app[off:off + len(pay)] == pay, "payload not byte-exact at the cave"
+print("payload byte-exact at 0x%08x, %d bytes, ends 0x%08x" % (CAVE, len(pay), CAVE + len(pay)))
+assert all(b == 0 for b in app[off + len(pay):CAVE_END - LOAD]), "cave tail not zero"
+
+diff = [i for i, (a, b) in enumerate(zip(app, stock)) if a != b]
+print("differing bytes", len(diff))
+allowed = set()
+for hook in (CALLSITE, PAINT_HOOK):
+    for k in range(8):
+        allowed.add(hook - LOAD + k)
+allowed |= set(range(off, off + len(pay)))
+bad = [i for i in diff if i not in allowed]
+assert not bad, "unexpected differing bytes at %s" % bad[:8]
+
+lo, hi = CAVE, CAVE + len(pay)
+for i in range(0, len(pay) - 3, 4):
+    w = struct.unpack_from("<I", pay, i)[0]
+    op = w >> 26
+    if op in (2, 3):
+        target = 0x80000000 | ((w & 0x03ffffff) << 2)
+        print("  blob+0x%03x %s 0x%08x" % (i, "j" if op == 2 else "jal", target))
+        assert not (lo <= target < hi), "absolute branch into payload at 0x%x" % i
+
+print("stream", len(img.app_stream), "limit", STREAM_LIMIT, "margin", STREAM_LIMIT - len(img.app_stream))
+print("OK")

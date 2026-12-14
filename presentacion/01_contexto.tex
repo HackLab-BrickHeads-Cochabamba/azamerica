@@ -1,0 +1,178 @@
+% ===========================================================================
+%  01 · El dispositivo y el problema
+% ===========================================================================
+\section{El dispositivo y el problema}
+\sectionframe{01}{El dispositivo y el problema}{Un receptor de satélite de consumo, cerrado, con un SoC que no estaba documentado.}
+
+\begin{frame}{El objetivo}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.50\textwidth}
+\kicker{Hardware}
+\begin{center}
+\renewcommand{\arraystretch}{1.28}
+\fontsize{8.4}{10}\selectfont
+\begin{tabular}{@{}>{\color{muted}}l@{\hspace{5mm}}l@{}}
+\toprule
+SoC & \textbf{Novatek NT78320} \\
+CPU & MIPS32 little-endian, 400 MHz \\
+RAM & 128 MB direccionables \\
+Flash & W25Q64FV, 8 MiB SPI NOR \\
+SO & eCos + pila TCP/IP FreeBSD \\
+Salida & OSD 720$\times$576 sobre HDMI \\
+Entrada & infrarrojos + USB HID \\
+\bottomrule
+\end{tabular}
+\end{center}
+\vspace{1mm}
+{\footnotesize\color{muted}Receptor DVB-S de consumo, con firmware V2.35 y actualización por USB/RS-232.}
+\end{column}
+\begin{column}{0.47\textwidth}
+\begin{card}
+\kicker{Punto de partida}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1.2pt}
+\item Un \file{.bin} de actualización de 4{,}99 MB.
+\item Un dump SPI completo de 8 MiB.
+\item Cero código fuente, esquemas o consola.
+\item UART localizada, pero sin documentación.
+\end{itemize}
+\end{card}
+\vspace{2.5mm}
+\begin{keybox}
+{\small\bfseries La pregunta:} ¿puede este receptor ejecutar código propio sin convertirse en un ladrillo?
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Reporte §1 y §9.1–9.5.}
+\end{frame}
+
+\begin{frame}{Hardware: abrir la caja sin manual}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.235\textwidth}
+\begin{center}
+\includegraphics[height=2.20cm]{../fotos/programmer.jpeg}\\[-1pt]
+{\fontsize{6.3}{7.5}\selectfont\color{muted}CH341A + zócalo SOP8\\para leer y grabar}
+\end{center}
+\end{column}
+\begin{column}{0.235\textwidth}
+\begin{center}
+\includegraphics[height=2.20cm]{../fotos/flash_memory_soldering.jpeg}\\[-1pt]
+{\fontsize{6.3}{7.5}\selectfont\color{muted}Flash desoldada,\\zócalo ya soldado}
+\end{center}
+\end{column}
+\begin{column}{0.235\textwidth}
+\begin{center}
+\includegraphics[height=2.20cm]{../fotos/UART_conns_PCB.jpeg}\\[-1pt]
+{\fontsize{6.3}{7.5}\selectfont\color{muted}TX, RX y GND\\soldados al PCB}
+\end{center}
+\end{column}
+\begin{column}{0.235\textwidth}
+\begin{center}
+\includegraphics[height=2.20cm]{../fotos/bus_pirate.jpeg}\\[-1pt]
+{\fontsize{6.3}{7.5}\selectfont\color{muted}Bus Pirate en la UART;\\esquema a mano}
+\end{center}
+\end{column}
+\end{columns}
+\vspace{0.04cm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.48\textwidth}
+\begin{card}
+\kicker{Sin mando y sin consola}
+{\footnotesize Control universal: código hallado por prueba y error. UART RS-232: tres líneas soldadas al PCB.}
+\end{card}
+\end{column}
+\begin{column}{0.48\textwidth}
+\begin{card}
+\kicker{Zócalo y pines extra}
+{\footnotesize Flash desoldada y zócalo SOP8 para el CH341A. Pines I2C explorados, sin continuar.}
+\end{card}
+\end{column}
+\end{columns}
+\vspace{0.03cm}
+\begin{keybox}
+{\footnotesize\bfseries Nada de esto era firmware:} sin mando, sin zócalo y sin UART no hay nada que observar.
+\end{keybox}
+\src{Fotos del banco de trabajo, 2026.}
+\end{frame}
+
+\begin{frame}{Cuatro capas, cuatro problemas distintos}
+\begin{center}
+\begin{tikzpicture}[
+  layer/.style={draw=line,fill=white,rounded corners=1.2mm,minimum width=10.55cm,minimum height=0.88cm,align=left,inner sep=2.2mm},
+  tag/.style={font=\fontsize{6.8}{8}\selectfont\bfseries,text=paper,fill=accent,rounded corners=0.8mm,inner sep=2.2pt}
+]
+\node[layer] (l1) at (0,2.00) {\textbf{Boot sector} \;·\; \addr{0x00000–0x0FFFF}\\[-1pt]
+  {\footnotesize stage-1 en claro + \texttt{BootManager V1.8} + verificador}};
+\node[tag,anchor=east] at ([xshift=-0.1cm]l1.west) {ARRANQUE};
+
+\node[layer] (l2) at (0,0.98) {\textbf{Contenedor} \;·\; \addr{0x10000–0x3CFFFF}\\[-1pt]
+  {\footnotesize \texttt{APP1NT78}, stream LZMA, AudioDSP}};
+\node[tag,anchor=east,fill=accent2] at ([xshift=-0.1cm]l2.west) {CÓDIGO};
+
+\node[layer] (l3) at (0,-0.04) {\textbf{Recursos y datos} \;·\; \addr{0x3D0000+}\\[-1pt]
+  {\footnotesize zlib para OSD/fuentes, bases de canales en claro}};
+\node[tag,anchor=east,fill=muted] at ([xshift=-0.1cm]l3.west) {DATOS};
+
+\node[layer] (l4) at (0,-1.06) {\textbf{Runtime del firmware}\\[-1pt]
+  {\footnotesize eCos, sockets, VFS, OSD, HID, tareas y heap}};
+\node[tag,anchor=east,fill=ink] at ([xshift=-0.1cm]l4.west) {SERVICIOS};
+
+\draw[-{Stealth[length=2mm]},line width=0.6pt,accent!55]
+  (l1.east) -- ++(0.45,0) |- (l4.east);
+\end{tikzpicture}
+\end{center}
+\vspace{0.15cm}
+\begin{keybox}
+{\footnotesize\bfseries Las tres primeras capas se leen y se parchean.} La cuarta convierte un hack en un \emph{port}: presta heap, ficheros, sockets y píxeles. El código propio vive aquí: hooks, caves y tareas eCos.
+\end{keybox}
+\src{Reporte §1, §2 y §9.74.}
+\end{frame}
+
+\begin{frame}{El mapa de flash que salió del dump}
+\vspace{0.1cm}
+\begin{center}
+\begin{tikzpicture}[x=1.72cm,y=1cm]
+  % 8 MiB = 8 unidades
+  \fill[accent!85] (0,0) rectangle (0.07,0.55);
+  \fill[accent2!80] (0.07,0) rectangle (3.78,0.55);
+  \fill[ink!12] (3.78,0) rectangle (4.00,0.55);
+  \fill[accent2!40] (4.00,0) rectangle (4.42,0.55);
+  \fill[ink!25] (4.42,0) rectangle (4.70,0.55);
+  \fill[ink!18] (4.70,0) rectangle (4.92,0.55);
+  \fill[paper!0] (4.92,0) rectangle (7.10,0.55);
+  \fill[accent2!55] (7.10,0) rectangle (7.71,0.55);
+  \fill[ink!8] (7.71,0) rectangle (8.0,0.55);
+  \draw[line] (0,0) rectangle (8,0.55);
+
+  \node[font=\fontsize{6.6}{8}\selectfont,text=paper,anchor=south,rotate=90] at (0.035,0.62) {BOOT};
+  \node[font=\fontsize{7}{8}\selectfont,text=paper] at (1.95,0.28) {Aplicación (3{,}7 MB)};
+  \node[font=\fontsize{6.6}{8}\selectfont,text=paper,anchor=south,rotate=90] at (4.21,0.62) {REC};
+  \node[font=\fontsize{6.6}{8}\selectfont,text=paper,anchor=south,rotate=90] at (4.56,0.62) {DB};
+  \node[font=\fontsize{6.6}{8}\selectfont,text=paper,anchor=south,rotate=90] at (7.40,0.62) {CANALES};
+
+  % marcas
+  \foreach \x/\lab in {0/0, 0.07/64\,K, 3.78/3{,}8\,M, 4.42/4{,}4\,M, 4.92/4{,}9\,M, 7.10/7{,}1\,M, 8/8\,M} {
+    \draw[line] (\x,0) -- (\x,-0.10);
+    \node[font=\fontsize{6.2}{7}\selectfont,text=muted,anchor=north] at (\x,-0.12) {\lab};
+  }
+  \draw[decorate,decoration={brace,amplitude=3pt},line width=0.5pt,muted]
+    (4.92,0.72) -- (7.10,0.72) node[midway,above=3pt,font=\fontsize{6.4}{8}\selectfont,text=muted] {espacio libre / relleno 0xFF};
+\end{tikzpicture}
+\end{center}
+\vspace{0.1cm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.52\textwidth}
+\begin{itemize}\setlength{\itemsep}{1.2pt}
+\item El update \file{.bin} no contiene el bootloader: mapea como \addr{flash = file + 0xFFC8}.
+\item App y DSP ocupan menos de la mitad del chip.
+\item Recursos y bases de datos son texto o zlib: editables sin criptografía.
+\end{itemize}
+\end{column}
+\begin{column}{0.45\textwidth}
+\begin{keybox}
+{\small\bfseries Consecuencia:} el código de arranque solo se puede tocar desde un dump SPI completo, no desde el \file{.bin} de actualización.
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Reporte §1, «E030 investigation» punto 1, y §9.76.}
+\end{frame}

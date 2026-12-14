@@ -1,0 +1,207 @@
+% ===========================================================================
+%  02 · Método y formato
+% ===========================================================================
+\section{Método y formato}
+\sectionframe{02}{Método y formato}{De un volcado de 8 MiB a una imagen que arranca: el pipeline completo.}
+
+\begin{frame}{Pipeline: del dump a una imagen que arranca}
+\vspace{0.25cm}
+\begin{center}
+\begin{tikzpicture}[
+  node distance=0pt,
+  pstep/.style={draw=line,fill=white,rounded corners=1.0mm,minimum width=1.86cm,minimum height=1.78cm,align=center,inner sep=1.5mm},
+  num/.style={font=\fontsize{6.2}{7}\selectfont\bfseries,text=paper,fill=accent,rounded corners=0.7mm,inner sep=1.8pt},
+  arr/.style={-{Stealth[length=1.8mm]},line width=0.55pt,accent!55}
+]
+\node[pstep] (s1) at (0,0) {\fontsize{6.6}{8}\selectfont Dump\\ SPI\\[3pt]CH341A\\ minipro};
+\node[num,anchor=north west] at ([xshift=1.0mm,yshift=-1.0mm]s1.north west) {1};
+\node[pstep] (s2) at (2.10,0) {\fontsize{6.6}{8}\selectfont Identificar\\ SoC\\[3pt]strings\\ boot log};
+\node[num,anchor=north west] at ([xshift=1.0mm,yshift=-1.0mm]s2.north west) {2};
+\node[pstep] (s3) at (4.20,0) {\fontsize{6.6}{8}\selectfont Desempaquetar\\[3pt]s926fw.py\\ zip2006};
+\node[num,anchor=north west] at ([xshift=1.0mm,yshift=-1.0mm]s3.north west) {3};
+\node[pstep] (s4) at (6.30,0) {\fontsize{6.6}{8}\selectfont RE estático\\[3pt]objdump\\ Unicorn};
+\node[num,anchor=north west] at ([xshift=1.0mm,yshift=-1.0mm]s4.north west) {4};
+\node[pstep] (s5) at (8.40,0) {\fontsize{6.6}{8}\selectfont Emular\\[3pt]Unicorn\\ Capstone};
+\node[num,anchor=north west] at ([xshift=1.0mm,yshift=-1.0mm]s5.north west) {5};
+\node[pstep] (s6) at (10.50,0) {\fontsize{6.6}{8}\selectfont Parchear\\ y repack\\[3pt]hook + cave\\ LZMA};
+\node[num,anchor=north west] at ([xshift=1.0mm,yshift=-1.0mm]s6.north west) {6};
+\node[pstep] (s7) at (12.60,0) {\fontsize{6.6}{8}\selectfont Verificar\\[3pt]diff, hash\\ hardware};
+\node[num,anchor=north west] at ([xshift=1.0mm,yshift=-1.0mm]s7.north west) {7};
+\foreach \k [evaluate=\k as \j using int(\k+1)] in {1,...,6} {
+  \draw[arr] (s\k.east) -- (s\j.west);
+}
+\end{tikzpicture}
+\end{center}
+\vspace{0.28cm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.56\textwidth}
+\begin{itemize}\setlength{\itemsep}{1.5pt}
+\item Cada etapa deja un artefacto reproducible y hasheado.
+\item La imagen stock y el dump original son la red de seguridad.
+\item El hardware solo confirma lo que el emulador ya descartó como error barato.
+\end{itemize}
+\end{column}
+\begin{column}{0.41\textwidth}
+\begin{keybox}
+{\small\bfseries Regla operativa:} un cambio por flasheo. Si algo falla, el delta dice qué lo causó.
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Reporte §4 y §9.64–9.88.}
+\end{frame}
+
+\begin{frame}{Herramientas}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.32\textwidth}
+\begin{card}
+\kicker{Hardware}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item Programador \textbf{CH341A} + zócalo SOP8.
+\item \texttt{minipro} para leer y verificar.
+\item UART a 115200 8N1 por Bus Pirate.
+\item Multímetro y analizador lógico Saleae.
+\end{itemize}
+\end{card}
+\end{column}
+\begin{column}{0.32\textwidth}
+\begin{card}
+\kicker{Binario}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \file{s926fw.py}: \texttt{info}, \texttt{unpack}, \texttt{repack}, \texttt{parity}, \texttt{hook}, \texttt{spi}.
+\item \file{zip2006.exe} (Wine): LZMA del fabricante.
+\item \texttt{llvm-mc}, \texttt{objcopy}, \texttt{objdump}.
+\item Python para diff, CRC y paridad.
+\end{itemize}
+\end{card}
+\end{column}
+\begin{column}{0.32\textwidth}
+\begin{card}
+\kicker{Emulación}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{Unicorn} ejecuta el payload aislado.
+\item \textbf{Capstone} desensambla y comprueba saltos.
+\item \file{work/emu.py}: el \texttt{BootManager} validando.
+\item Tests de pila, retorno y reentrada.
+\end{itemize}
+\end{card}
+\end{column}
+\end{columns}
+\vspace{0.12cm}
+\begin{keybox}
+{\footnotesize\bfseries Nada exótico salvo el formato:} \file{zip2006.exe} se quedó en el repositorio como dependencia dura del repack.
+\end{keybox}
+\src{Reporte «Working files» y §9.76.}
+\end{frame}
+
+\begin{frame}{El giro: no había cifrado}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.48\textwidth}
+\begin{card}
+\kicker{Lo que parecía}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item Entropía $\approx 7{,}997$ en 3{,}8 MB.
+\item Sin XOR repetido (periodos 1–4096).
+\item Sin bloques ECB repetidos.
+\item Todo apuntaba a cifrado propietario.
+\end{itemize}
+\end{card}
+\end{column}
+\begin{column}{0.48\textwidth}
+\begin{card}
+\kicker{Lo que era}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \textbf{LZMA} del SDK + transformación de direcciones.
+\item \file{zip2006.exe} descomprime a 8.256.256 B en \addr{0x802B0000}.
+\item Recompresión determinista, byte a byte.
+\item Repack sin cambios reproduce el \file{.bin} stock.
+\end{itemize}
+\end{card}
+\end{column}
+\end{columns}
+\vspace{0.18cm}
+\begin{keybox}
+{\footnotesize\bfseries Cero criptografía.} No hubo que extraer claves: hubo que descubrir la herramienta y el contrato del contenedor.
+\end{keybox}
+\src{Reporte, «Update — findings that supersede…».}
+\end{frame}
+
+\begin{frame}{El contenedor de actualización}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.53\textwidth}
+\kicker{Header big-endian desde el offset 0x38}
+\vspace{1pt}
+{\fontsize{7.4}{9}\selectfont
+\renewcommand{\arraystretch}{1.08}
+\begin{tabular}{@{}l@{\hspace{4mm}}l@{\hspace{4mm}}l@{}}
+\toprule
+\textbf{Off} & \textbf{Campo} & \textbf{V2.35} \\
+\midrule
+\texttt{+0x00} & magic & \addr{0x31415926} \\
+\texttt{+0x04} & id & \texttt{APP1NT78} \\
+\texttt{+0x14} & payload\_len & \addr{0x3A0584} \\
+\texttt{+0x18} & load & \addr{0x802B0000} \\
+\texttt{+0x1C} & entry & \addr{0x802B01BC} \\
+\texttt{+0x24} & sección & \texttt{GzRo100a} \\
+\texttt{+0x3C} & stream\_len & \addr{0x31DB60} \\
+\texttt{+0x44} & DSP & \texttt{AudioDSP} \\
+\texttt{+0x58} & stream LZMA & 3{,}27 MB \\
+\bottomrule
+\end{tabular}}
+\end{column}
+\begin{column}{0.44\textwidth}
+\begin{card}
+\kicker{Geometría}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item El \file{.bin} empieza en \addr{0x010000}: \addr{flash = file + 0xFFC8}.
+\item Header en claro; payload LZMA.
+\item DSP aparte, con su propio digest.
+\item Ocupa menos de la mitad del chip.
+\end{itemize}
+\end{card}
+\vspace{2mm}
+\begin{tealbox}
+{\footnotesize\bfseries El contrato:} magic, tipo de header, atributo \texttt{0xAA55}, paridad y entrada. Nada más se valida en el bootloader.
+\end{tealbox}
+\end{column}
+\end{columns}
+\src{Reporte, tabla del header, y §9.76.}
+\end{frame}
+
+\begin{frame}[fragile]{Integridad: la palabra de paridad y el E030}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.53\textwidth}
+\kicker{La regla, en una línea}
+\begin{lstlisting}
+parity = XOR de palabras u32 LE en
+  file[0x38, 0x38+payload_len-4)
+stored en file[0x38 + payload_len - 4]
+stock: stored D12FE8EB == computed
+\end{lstlisting}
+\vspace{1.5mm}
+{\footnotesize La rutina vive en \addr{0x80003760}; su caller, en \addr{0x80003838}. El \texttt{BootManager} imprime \texttt{Image Parity Fail}.}
+\end{column}
+\begin{column}{0.44\textwidth}
+\begin{card}
+\kicker{La trampa}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item Los builds parcheados conservaron la paridad stock.
+\item El receptor respondió \texttt{Failed!} / \texttt{E030}.
+\item Recalcularla era necesario, pero no suficiente.
+\item El fallo real estaba en el actualizador USB de la app.
+\end{itemize}
+\end{card}
+\vspace{1.5mm}
+\begin{keybox}
+{\footnotesize La ruta fiable no fue el update USB: fue programar el flash SPI y conservar el dump como restauración.}
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Reporte «E030 investigation», puntos 6–7.}
+\end{frame}

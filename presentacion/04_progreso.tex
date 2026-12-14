@@ -1,0 +1,250 @@
+% ===========================================================================
+%  04 · Progreso en hardware
+% ===========================================================================
+\section{Progreso en hardware}
+\sectionframe{04}{Progreso en hardware}{Diecinueve días de iteraciones: de una línea por UART a un WAD de 11 MB en RAM.}
+
+\begin{frame}{La línea de tiempo}
+\vspace{0.15cm}
+\begin{center}
+\begin{tikzpicture}[x=1.80cm,y=1cm]
+  \draw[line,line width=1.2pt] (0,0) -- (6.05,0);
+  \foreach \i in {0,...,5} {
+    \fill[accent] (\i*1.21,0) circle (2.1pt);
+  }
+  % fechas y hitos alternados
+  \node[anchor=south,align=center,text width=2.30cm,font=\fontsize{6.9}{8.4}\selectfont]
+    at (0,0.18) {\textbf{\color{accent}22 nov}\\Dump SPI +\\primer informe};
+  \node[anchor=north,align=center,text width=2.30cm,font=\fontsize{6.9}{8.4}\selectfont]
+    at (1.21,-0.18) {\textbf{\color{accent}25 nov}\\Primer código\\propio en la caja};
+  \node[anchor=south,align=center,text width=2.30cm,font=\fontsize{6.9}{8.4}\selectfont]
+    at (2.42,0.18) {\textbf{\color{accent}26–27 nov}\\GPIO, panel\\y teclas por I2C};
+  \node[anchor=north,align=center,text width=2.30cm,font=\fontsize{6.9}{8.4}\selectfont]
+    at (3.63,-0.18) {\textbf{\color{accent}28–30 nov}\\Framebuffer:\\DRAWLIVES};
+  \node[anchor=south,align=center,text width=2.30cm,font=\fontsize{6.9}{8.4}\selectfont]
+    at (4.84,0.18) {\textbf{\color{accent}1–2 dic}\\WAD en RAM,\\TITLEPIC};
+  \node[anchor=north,align=center,text width=2.30cm,font=\fontsize{6.9}{8.4}\selectfont]
+    at (6.05,-0.18) {\textbf{\color{accent}3–5 dic}\\Primera persona,\\netloader, menú};
+\end{tikzpicture}
+\end{center}
+\vspace{0.35cm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.52\textwidth}
+\begin{itemize}\setlength{\itemsep}{1.4pt}
+\item Cada hito añadió una capacidad, no solo un parche.
+\item El orden lo dictó el riesgo: primero ejecución, luego datos, después píxeles.
+\item La red llegó al final, cuando ya había algo que cargar.
+\end{itemize}
+\end{column}
+\begin{column}{0.45\textwidth}
+\begin{keybox}
+{\small\bfseries 19 días} entre el primer dump y una imagen con Doom jugable a 22 FPS. Sin SDK, sin esquemas y sin depurador.
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Cronología reconstruida del reporte y del repositorio.}
+\end{frame}
+
+\begin{frame}{Primero, saber que ejecutábamos código}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.48\textwidth}
+\begin{card}
+\kicker{25 nov · Hello World}
+\vspace{2pt}
+{\footnotesize Se sustituyeron cadenas propias de la UI (EN/PT/ES) por \texttt{Hello World}. Cambiar solo texto no toca código: si aparece en HDMI, la imagen parcheada es la que corre.}
+\end{card}
+\vspace{1mm}
+\begin{card}
+\kicker{26 nov · GPIOMON2}
+\vspace{2pt}
+{\footnotesize Hook en \addr{0x8064F0A8}. Una tabla de 8 bancos aparece solo en páginas que dibujan texto: \textit{Antenna Setting}, \textit{USALS}, \textit{Patch Menu}.}
+\end{card}
+\end{column}
+\begin{column}{0.48\textwidth}
+\begin{card}
+\kicker{27 nov · El panel no era GPIO}
+\vspace{2pt}
+{\footnotesize \addr{0xBD0B0000} resultó ser el controlador de panel: comando \texttt{0x7E..}, respuesta, 7 segmentos y 12 bits de lámpara. No hay 256 pads.}
+\end{card}
+\vspace{1mm}
+\begin{card}
+\kicker{27 nov · I2CKEY}
+\vspace{2pt}
+{\footnotesize Los eventos de tecla se reenviaron por el bus del demodulador a un Arduino esclavo en \texttt{0x42}. El receptor es maestro; el Arduino escucha.}
+\end{card}
+\end{column}
+\end{columns}
+\vspace{0.12cm}
+\begin{keybox}
+{\footnotesize\bfseries Lección temprana:} el \emph{feedback} visual en el OSD es más rápido y fiable que la UART. La caja se convirtió en su propio depurador.
+\end{keybox}
+\src{Reporte §9.6–9.14.}
+\vspace{-2pt}
+\end{frame}
+
+\begin{frame}{UART y OSD: la caja como instrumento}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.20\textwidth}
+\begin{center}
+\includegraphics[height=2.65cm]{../fotos/saleae_and_device.jpeg}\\[-1pt]
+{\fontsize{6.2}{7.4}\selectfont\color{muted}Saleae + Arduino esclavo I2C}
+\end{center}
+\end{column}
+\begin{column}{0.42\textwidth}
+\begin{center}
+\includegraphics[height=2.65cm]{../fotos/uart_capture.jpg}\\[-1pt]
+{\fontsize{6.2}{7.4}\selectfont\color{muted}UART 115200: boot y arranque}
+\end{center}
+\end{column}
+\begin{column}{0.20\textwidth}
+\begin{center}
+\includegraphics[height=2.65cm]{../fotos/hello_world.jpeg}\\[-1pt]
+{\fontsize{6.2}{7.4}\selectfont\color{muted}Hello World en el OSD}
+\end{center}
+\end{column}
+\end{columns}
+\vspace{0.10cm}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.52\textwidth}
+\begin{itemize}\setlength{\itemsep}{1.2pt}
+\item La UART cuenta el arranque: boot, carga SPI y app.
+\item Saleae y el Arduino esclavo observan el bus I2C.
+\item El OSD confirma que la imagen parcheada es la que corre.
+\end{itemize}
+\end{column}
+\begin{column}{0.45\textwidth}
+\begin{keybox}
+{\footnotesize\bfseries Dos instrumentos, dos preguntas:} la UART explica \emph{cómo arranca}; el OSD demuestra \emph{qué código está vivo}.
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Fotos del banco de trabajo; reporte §9.6–9.14.}
+\end{frame}
+
+\begin{frame}[fragile]{Bisect en hardware: el camino hasta el WAD}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.53\textwidth}
+\kicker{Dos lecturas que cambiaron el rumbo}
+\begin{lstlisting}
+V:19 S:00CC T:0008 C:000003C8
+H:FFFFFFFF N:00000000 D:00000000
+
+V:21 S:00CC T:0008 C:0034 R:0001
+H:00000003 N:00000040 M:0040
+D:44415749
+\end{lstlisting}
+\vspace{2mm}
+{\footnotesize
+\texttt{H:3} = descriptor real; \texttt{N:0x40} = 64 bytes leídos; \texttt{M:0x40} = índice 6; \texttt{D:44415749} = \texttt{"IWAD"}.}
+\end{column}
+\begin{column}{0.44\textwidth}
+\begin{card}
+\kicker{Qué se probó}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1.1pt}
+\item Crear una tarea desde el hook: seguro.
+\item Dibujar desde una tarea ajena: seguro.
+\item \texttt{fopen}/\texttt{fread}/\texttt{fclose}: seguros.
+\item Hooks en el \texttt{fopen} del sistema: todos fatales.
+\end{itemize}
+\end{card}
+\vspace{2mm}
+\begin{keybox}
+{\footnotesize El path bueno era relativo: \texttt{DOOM.WAD}. \texttt{/udska1/...} no existe para \texttt{fopen}; el menú USB cambia el \emph{cwd}.}
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Reporte §9.67–9.73.}
+\end{frame}
+
+\begin{frame}[fragile]{v22: 11 MB de WAD en RAM}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.48\textwidth}
+\kicker{Los pools del firmware}
+{\fontsize{8.0}{9.5}\selectfont
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}l@{\hspace{4mm}}r@{\hspace{4mm}}l@{}}
+\toprule
+Pool & Tamaño & Uso \\
+\midrule
+\texttt{VPool} & 57{,}2 MB & vídeo \\
+\texttt{PlatPool} & 205 KB & plataforma \\
+\texttt{APool} & 1{,}6 MB & aplicación \\
+\texttt{AppPool} & 44{,}0 MB & heap general \\
+\bottomrule
+\end{tabular}}
+\vspace{0.2cm}
+\begin{itemize}\setlength{\itemsep}{1.2pt}
+\item \texttt{malloc} probado con 11 MB en \texttt{AppPool}.
+\item El WAD se lee en trozos de \texttt{0x400} bytes.
+\item El motor recibe el puntero y el tamaño, no un path.
+\end{itemize}
+\end{column}
+\begin{column}{0.49\textwidth}
+\kicker{Lectura en hardware}
+\begin{lstlisting}
+V:22 S:00CC T:0008 C:0240 R:0001
+Z:00AA4920 P:86342510
+N:00AA4920 D:44415749 X:2C0FCF71
+\end{lstlisting}
+\vspace{1.5mm}
+{\footnotesize
+\texttt{Z} = 11.159.840 B; \texttt{P} = buffer en \texttt{0x86342510}; \texttt{N} = todos los bytes; \texttt{X} = XOR de 2.789.960 palabras, igual al fichero.}
+\vspace{1.5mm}
+\begin{keybox}
+{\footnotesize No es un contador de bytes: es una verificación de contenido de 11 MB.}
+\end{keybox}
+\end{column}
+\end{columns}
+\src{Reporte §9.74–9.75.}
+\end{frame}
+
+\begin{frame}{v23 / v24: los primeros píxeles de Doom}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.49\textwidth}
+\begin{center}
+\includegraphics[width=4.0cm]{../work/preview_v23.png}\\[-1pt]
+{\fontsize{6.8}{8}\selectfont\color{muted}v23 · rejilla 16$\times$16 de \texttt{PLAYPAL}}
+\end{center}
+{\footnotesize La rejilla se pintó en el plano escaneado \texttt{+0x5C}. El TV mostró los 256 bloques.}
+\end{column}
+\begin{column}{0.49\textwidth}
+\begin{center}
+\includegraphics[width=4.0cm]{../work/preview_v24.png}\\[-1pt]
+{\fontsize{6.8}{8}\selectfont\color{muted}v24 · \texttt{TITLEPIC} escalado a 720$\times$576}
+\end{center}
+{\footnotesize El lump 601 usa headers de post de 4 bytes. Dos posts por columna cubren las 200 filas.}
+\end{column}
+\end{columns}
+\vspace{0.1cm}
+\begin{keybox}
+{\footnotesize De una rejilla de paleta a la portada real de Doom en un día. La escala 2{,}25$\times$ / 2{,}88$\times$ rellena el 4:3 del OSD.}
+\end{keybox}
+\src{Reporte §9.76–9.78.}
+\end{frame}
+
+\begin{frame}{Primera persona: un renderer sobre los lumps del WAD}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.55\textwidth}
+\begin{center}
+\includegraphics[width=6.4cm]{../map.jpeg}
+\end{center}
+{\fontsize{6.6}{7.8}\selectfont\color{muted}Renderer de primera persona sobre el mapa clásico, conviviendo con la UI stock.}
+\end{column}
+\begin{column}{0.42\textwidth}
+\kicker{Raycast, no el renderer de Doom}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item 240 columnas $\times$ 130 filas, columnas de 3 px.
+\item Rayos sobre \texttt{VERTEXES}, \texttt{LINEDEFS}, \texttt{SECTORS}.
+\item Punto fijo, \texttt{focal = 160}, sin FPU.
+\item Salida directa a \texttt{+0x5C}.
+\end{itemize}
+\vspace{1.5mm}
+\begin{tealbox}
+{\footnotesize Prueba de concepto del \emph{game loop} y del \emph{viewport}; no sustituye al renderer del motor.}
+\end{tealbox}
+\end{column}
+\end{columns}
+\src{Reporte y \file{work/v24/first\_person.h}, \file{wireframe.c}.}
+\end{frame}

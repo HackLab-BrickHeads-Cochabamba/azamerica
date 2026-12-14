@@ -143,7 +143,11 @@ base:
     sw      $gp, 0($t4)
     addiu   $a0, $s0, thread_entry-base
     move    $a1, $zero
+    .ifdef FBA_NETWORK
+    lui     $a2, 1
+    .else
     addiu   $a2, $zero, 0x4000
+    .endif
     addiu   $a3, $zero, 0x1c
     addiu   $t0, $s0, tname-base
     sw      $t0, 0x10($sp)
@@ -651,6 +655,7 @@ copy_done:
     nop
 
     .ifdef USB_RENDERER
+    .ifndef FBA_NETWORK
     addiu   $t3, $s0, wad_buffer-base
     lw      $t0, 0($t3)
     bnez    $t0, wad_ready_for_payload
@@ -674,6 +679,20 @@ copy_done:
     b       crc_fail
     nop
 wad_ready_for_payload:
+    .endif
+    .ifdef USB_SEEK_TEST
+    addiu   $t9, $s0, usb_seek_test-base
+    jalr    $t9
+    nop
+    addiu   $t3, $s0, probe-base
+    sw      $v0, 0($t3)
+    addiu   $t3, $s0, tstage-base
+    addiu   $t0, $zero, 12
+    sw      $t0, 0($t3)
+    addiu   $t9, $s0, send_status-base
+    jalr    $t9
+    nop
+    .endif
     .endif
 
     addiu   $t0, $zero, 8
@@ -742,7 +761,11 @@ cpy_done:
     # entry = cave exec buffer; the payload never runs from the heap
     payload_address $t0
     addiu   $t4, $s0, entry-base
+    .ifdef FBA_NETWORK
+    sw      $zero, 0($t4)
+    .else
     sw      $t0, 0($t4)
+    .endif
     # until the first paint calls it, telemetry reports the jump address
     addiu   $t4, $s0, probe-base
     sw      $t0, 0($t4)
@@ -758,10 +781,24 @@ no_stage_free:
     addiu   $t4, $s0, staging-base
     sw      $zero, 0($t4)
 
+    .ifdef FBA_NETWORK
+    # Dispatch the uploaded ELF loader on the task with working USB access.
+    move    $a0, $zero
+    move    $a1, $zero
+    move    $a2, $zero
+    addiu   $a3, $s0, probe-base
+    payload_address $t9
+    jalr    $t9
+    nop
+    .endif
     addiu   $t4, $s0, loaded-base
     addiu   $t0, $zero, 1
     sw      $t0, 0($t4)
+    .ifdef FBA_NETWORK
+    addiu   $t0, $zero, 13
+    .else
     addiu   $t0, $zero, 6
+    .endif
     addiu   $t4, $s0, tstage-base
     sw      $t0, 0($t4)
     addiu   $t9, $s0, send_status-base
@@ -1279,6 +1316,9 @@ line2:
     .space  32
     .ifdef USB_RENDERER
     .include "usb_wad.s"
+    .ifdef USB_SEEK_TEST
+    .include "usb_seek_test.s"
+    .endif
     .else
     # fixed executable buffer for the network payload.  It lives inside the
     # cave (RAM, executable -- the loader runs from the same region), so the

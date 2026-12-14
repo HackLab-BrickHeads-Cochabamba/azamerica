@@ -1,0 +1,177 @@
+% ===========================================================================
+%  08 · Material de respaldo
+% ===========================================================================
+\section{Material de respaldo}
+
+\begin{frame}{Backup A · Direcciones que importan}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.49\textwidth}
+\kicker{Arranque y contenedor}
+{\fontsize{7.1}{8.5}\selectfont
+\renewcommand{\arraystretch}{1.16}
+\begin{tabular}{@{}l@{\hspace{3mm}}l@{}}
+\toprule
+Qué & Dirección \\ \midrule
+Carga de la app & \addr{0x802B0000} \\
+Entrada de la app & \addr{0x802B01BC} \\
+Verificador de paridad & \addr{0x80003760} \\
+Caller de paridad & \addr{0x80003838} \\
+Mapa de flash & \texttt{file + 0xFFC8} \\
+Constructor de menú & \addr{0x80540BB0} \\
+Tabla de acciones & \addr{0x808F4858} \\
+Cave del loader & \addr{0x80A67730} \\
+\bottomrule
+\end{tabular}}
+\end{column}
+\begin{column}{0.49\textwidth}
+\kicker{Runtime y servicios}
+{\fontsize{7.1}{8.5}\selectfont
+\renewcommand{\arraystretch}{1.16}
+\begin{tabular}{@{}l@{\hspace{3mm}}l@{}}
+\toprule
+Qué & Dirección \\ \midrule
+API de texto OSD & \addr{0x8064F0A8} \\
+Hook de pintura & \addr{0x8051F770} \\
+Commit del OSD & \addr{0x8046F6C8} \\
+Plano escaneado & \texttt{surface+0x5C} \\
+Ancho / alto & \texttt{+0x4C / +0x4E} \\
+Palabra IR & \addr{0x809F9DAC} \\
+\texttt{sendto} & \addr{0x80772BD0} \\
+\texttt{recvfrom} & \addr{0x80772D50} \\
+\bottomrule
+\end{tabular}}
+\end{column}
+\end{columns}
+\vspace{0.3cm}
+\begin{keybox}
+{\footnotesize El detalle de cada símbolo, su caller y la evidencia de hardware están en \file{S926\_custom\_code\_report.md}; esta tabla es solo la chuleta de la charla.}
+\end{keybox}
+\end{frame}
+
+\begin{frame}[fragile]{Backup B · El pipeline, en comandos}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.55\textwidth}
+\begin{lstlisting}
+# 1. inspeccionar y desempaquetar
+python3 s926fw.py info stock.bin
+python3 s926fw.py unpack stock.bin app/
+
+# 2. verificar / recalcular paridad
+python3 s926fw.py parity stock.bin
+python3 s926fw.py repack stock.bin app.bin new.bin
+
+# 3. inyectar payload en el cave
+python3 s926fw.py hook stock.bin app.bin \
+    payload.bin out.bin \
+    --cave 0x80a67724 --at 0x8064f0a8
+
+# 4. fundir el update en el dump SPI
+python3 s926fw.py spi dump.bin out.bin flash.bin
+
+# 5. programar y verificar
+minipro -p "W25Q64FV@SOIC8" -w flash.bin
+\end{lstlisting}
+\end{column}
+\begin{column}{0.42\textwidth}
+\begin{card}
+\kicker{Del fuente al binario}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1pt}
+\item \texttt{llvm-mc -triple=mipsel -filetype=obj}.
+\item \texttt{llvm-objcopy -O binary --only-section=.text}.
+\item Ensamblar con \texttt{.set noreorder} y \texttt{.align 2}.
+\item Build de Doom: \file{build\_freestanding.sh}.
+\item Rebase ELF: \file{rebase\_elf.py} (64 KiB).
+\end{itemize}
+\end{card}
+\vspace{2mm}
+\begin{tealbox}
+{\footnotesize Los comandos son estables; los números de versión y las rutas absolutas cambian. Los scripts del repo son la fuente de verdad.}
+\end{tealbox}
+\end{column}
+\end{columns}
+\end{frame}
+
+\begin{frame}{Backup C · Mapa del repositorio}
+\leavevmode
+{\fontsize{7.3}{8.8}\selectfont
+\renewcommand{\arraystretch}{1.2}
+\begin{tabular}{@{}p{4.5cm}p{9.6cm}@{}}
+\toprule
+\textbf{Archivo / directorio} & \textbf{Para qué sirve} \\ \midrule
+\file{S926\_custom\_code\_report.md} & Reporte técnico completo: método, hallazgos, direcciones, evidencia y cronología. \\
+\file{s926fw.py} & Herramienta de contenedor: \texttt{info}, \texttt{parity}, \texttt{unpack}, \texttt{repack}, \texttt{hook}, \texttt{spi}. \\
+\file{zip2006.exe} & Compresor LZMA del fabricante; se ejecuta con Wine. Dependencia dura del repack. \\
+\file{work/emu.py} & Emulación del payload y del validador con Unicorn. \\
+\file{work/doomgeneric/} & Motor upstream, plataforma S926, runtime, loader USB y scripts de menú. \\
+\file{work/v24/} & Primer renderer de primera persona sobre lumps del WAD. \\
+\file{work/v27/} & Sondas de menú, teclado, IR y USB; artefactos de la fase de entrada. \\
+\file{presentacion/} & Esta charla: fuentes Beamer, tema y figuras referenciadas. \\
+\bottomrule
+\end{tabular}}
+\vspace{0.22cm}
+\begin{keybox}
+{\footnotesize Regla de higiene: todo artefacto intermedio se guarda con hash y versión. El dump SPI original nunca se sobrescribe.}
+\end{keybox}
+\end{frame}
+
+\begin{frame}{Backup D · Glosario mínimo}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.49\textwidth}
+\begin{description}\setlength{\itemsep}{1.0pt}
+\item[\kicker{Cave}] Zona de ceros dentro del binario donde cabe código nuevo sin añadir secciones.
+\item[\kicker{Hook}] Salto absoluto desde una función stock al payload; el prólogo desplazado se reubica.
+\item[\kicker{IWAD}] Contenedor de datos de Doom: directorio de \emph{lumps}, paleta, mapas, gráficos y sonidos.
+\item[\kicker{Lump}] Bloque direccionable del WAD; el motor lo referencia por nombre o índice.
+\item[\kicker{PT\_LOAD}] Segmento cargable de un ELF; define dirección virtual, tamaño de fichero y de memoria.
+\end{description}
+\end{column}
+\begin{column}{0.49\textwidth}
+\begin{description}\setlength{\itemsep}{1.0pt}
+\item[\kicker{Paridad}] XOR de palabras de 32 bits del payload; el bootloader la compara antes de arrancar.
+\item[\kicker{eCos}] Sistema operativo embebido del firmware: tareas, semáforos, heap y drivers.
+\item[\kicker{OSD}] Capa de gráficos del firmware; su superficie de $720\times576$ se escribe en BGRA.
+\item[\kicker{Pitch}] Bytes por fila; aquí $720\times4=2880$. Confundirlo desplaza la imagen.
+\item[\kicker{Netloader}] Loader residente que recibe un payload por UDP, lo verifica y lo ejecuta.
+\end{description}
+\end{column}
+\end{columns}
+\vspace{0.15cm}
+\begin{keybox}
+{\footnotesize Si una palabra no aparece aquí, está definida en el reporte con la dirección y el experimento que la respaldan.}
+\end{keybox}
+\end{frame}
+
+\begin{frame}{Backup E · Referencias y lecturas}
+\begin{columns}[T,onlytextwidth]
+\begin{column}{0.52\textwidth}
+\kicker{Dentro del repositorio}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1.3pt}
+\item \file{S926\_custom\_code\_report.md} — fuente principal.
+\item \file{S926\_linux\_port\_plan.md} — hoja de ruta Linux.
+\item \file{S926\_metal\_slug\_x\_context.md} — viabilidad Neo Geo.
+\item \file{S926\_offline\_wikipedia\_llm\_investigation.md} — ZIM y modelos.
+\item \file{context\_network.md} — netloader y telemetría.
+\item \file{work/doomgeneric/README.md} — build y despliegue.
+\end{itemize}
+\end{column}
+\begin{column}{0.45\textwidth}
+\kicker{Referencias externas}
+\vspace{2pt}
+\begin{itemize}\setlength{\itemsep}{1.3pt}
+\item DoomGeneric (upstream).
+\item Unicorn Engine y Capstone.
+\item Documentación de framebuffer de Linux.
+\item Driver \texttt{ehci-platform} de Linux.
+\item Kiwix / formato ZIM.
+\item MAME, driver Neo Geo (tiempos).
+\end{itemize}
+\end{column}
+\end{columns}
+\vspace{0.3cm}
+\begin{darkbox}
+{\fontsize{10.5}{13}\selectfont\bfseries\color{paper}Todo el material de esta charla es reproducible con el repositorio y un S926 con su dump original.}\\[2pt]
+{\fontsize{8}{10}\selectfont\color{paper!60}Si vas a flashear: lee el reporte, guarda el dump y verifica la paridad antes de escribir.}
+\end{darkbox}
+\end{frame}
